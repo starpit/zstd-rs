@@ -312,3 +312,25 @@ fn assert_roundtrip_level(data: &[u8], level: CompressionLevel) -> Vec<u8> {
     assert!(decoded == data, "zstd decoded something else");
     compressed
 }
+
+#[test]
+fn better_and_best_roundtrip_and_compress_more() {
+    let mut data = Vec::new();
+    for idx in 0..10 {
+        extern crate std;
+        if let Ok(file) = std::fs::read(std::format!("./decodecorpus_files/z{:06}", idx)) {
+            data.extend(file);
+        }
+    }
+    data.extend(text_like(3 * 1024 * 1024));
+    let mut previous = usize::MAX;
+    for level in [
+        CompressionLevel::Default,
+        CompressionLevel::Better,
+        CompressionLevel::Best,
+    ] {
+        let compressed = assert_roundtrip_level(&data, level);
+        assert!(compressed.len() < previous, "{:?}", level);
+        previous = compressed.len();
+    }
+}

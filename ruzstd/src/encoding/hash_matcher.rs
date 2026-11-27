@@ -26,6 +26,10 @@ pub(crate) enum Strategy {
     Fast,
     /// Like level 3 of the reference implementation
     DoubleFast,
+    /// Hash chains with lazy matching, like level 7 of the reference implementation
+    Lazy,
+    /// Hash chains with lazy matching two positions ahead, like level 11 of the reference implementation
+    Lazy2,
 }
 
 /// The parameters of a strategy. These are constants so the matching loop is compiled
@@ -62,6 +66,46 @@ impl Params for DoubleFastParams {
     const SEARCH_STRENGTH: u32 = 8;
 }
 
+/// The parameters of the strategies that search hash chains
+trait ChainParams: Params {
+    /// Size of the chain table, which links each position to the previous one with the same hash
+    const CHAIN_LOG: u32;
+    /// Up to `1 << SEARCH_LOG` positions of a chain are compared
+    const SEARCH_LOG: u32;
+    /// How many positions ahead lazy matching looks for a better match (1 or 2)
+    const DEPTH: u32;
+}
+
+/// Level 7: `{ windowLog 21, chainLog 19, hashLog 20, searchLog 4, minMatch 5, ZSTD_lazy }`
+struct LazyParams;
+impl Params for LazyParams {
+    const WINDOW_LOG: u32 = 21;
+    const HASH_LOG: u32 = 20;
+    const HASH_LEN: usize = 5;
+    const LONG_HASH_LOG: u32 = 0;
+    const SEARCH_STRENGTH: u32 = 8;
+}
+impl ChainParams for LazyParams {
+    const CHAIN_LOG: u32 = 19;
+    const SEARCH_LOG: u32 = 4;
+    const DEPTH: u32 = 1;
+}
+
+/// Level 11: `{ windowLog 22, chainLog 21, hashLog 22, searchLog 6, minMatch 5, ZSTD_lazy2 }`
+struct Lazy2Params;
+impl Params for Lazy2Params {
+    const WINDOW_LOG: u32 = 22;
+    const HASH_LOG: u32 = 22;
+    const HASH_LEN: usize = 5;
+    const LONG_HASH_LOG: u32 = 0;
+    const SEARCH_STRENGTH: u32 = 8;
+}
+impl ChainParams for Lazy2Params {
+    const CHAIN_LOG: u32 = 21;
+    const SEARCH_LOG: u32 = 6;
+    const DEPTH: u32 = 2;
+}
+
 /// Hashing reads 8 bytes at a time, positions closer than this to the end of a block are not matched
 const HASH_READ_SIZE: usize = 8;
 /// Dropping data that left the window moves the window to the front of the buffer, so it is only
@@ -85,6 +129,10 @@ pub(crate) struct HashMatcher {
     table: Vec<u32>,
     /// Like `table` but for 8 bytes, only used by [`Strategy::DoubleFast`]
     long_table: Vec<u32>,
+    /// Only used by the lazy strategies: at `pos & mask` the previous position with the same hash as `pos`
+    chain_table: Vec<u32>,
+    /// Only used by the lazy strategies: positions from here on are not in the hash chains yet
+    next_to_insert: usize,
     /// Offsets of the two most recent matches, tried first since they are cheap to encode.
     /// These might not be exactly what the encoder's offset history contains, but
     /// they don't need to be, they are only used to look for matches.
@@ -102,6 +150,8 @@ impl HashMatcher {
             // Allocated on reset so only the tables that are needed are allocated
             table: Vec::new(),
             long_table: Vec::new(),
+            chain_table: Vec::new(),
+            next_to_insert: 0,
             recent_offsets: [1, 4],
         }
     }
@@ -110,16 +160,29 @@ impl HashMatcher {
         match self.strategy {
             Strategy::Fast => 1 << FastParams::WINDOW_LOG,
             Strategy::DoubleFast => 1 << DoubleFastParams::WINDOW_LOG,
+            Strategy::Lazy => 1 << LazyParams::WINDOW_LOG,
+            Strategy::Lazy2 => 1 << Lazy2Params::WINDOW_LOG,
         }
     }
 
     /// Prepares the matcher for a new frame
     pub(crate) fn reset(&mut self, strategy: Strategy) {
         self.strategy = strategy;
-        let (hash_log, long_hash_log) = match strategy {
-            Strategy::Fast => (FastParams::HASH_LOG, FastParams::LONG_HASH_LOG),
-            Strategy::DoubleFast => (DoubleFastParams::HASH_LOG, DoubleFastParams::LONG_HASH_LOG),
+        let (hash_log, long_hash_log, chain_log) = match strategy {
+            Strategy::Fast => (FastParams::HASH_LOG, FastParams::LONG_HASH_LOG, 0),
+            Strategy::DoubleFast => (
+                DoubleFastParams::HASH_LOG,
+                DoubleFastParams::LONG_HASH_LOG,
+                0,
+            ),
+            Strategy::Lazy => (LazyParams::HASH_LOG, 0, LazyParams::CHAIN_LOG),
+            Strategy::Lazy2 => (Lazy2Params::HASH_LOG, 0, Lazy2Params::CHAIN_LOG),
         };
+        self.chain_table.clear();
+        if chain_log > 0 {
+            self.chain_table.resize(1 << chain_log, 0);
+        }
+        self.next_to_insert = 0;
         self.block_start = 0;
         self.block_end = 0;
         self.filled = 0;
@@ -153,7 +216,12 @@ impl HashMatcher {
         if self.filled + min_len > COMPACTION_FACTOR * window_size {
             // Drop what the next block can't refer to anymore. Moving the data to the front is
             // only done once the buffer holds about twice the window, so each byte moves about once.
-            let drop = self.block_end.saturating_sub(window_size);
+            let mut drop = self.block_end.saturating_sub(window_size);
+            if !self.chain_table.is_empty() {
+                // Positions index the chain table modulo its size. Dropping a multiple of it
+                // keeps every position at its slot.
+                drop &= !(self.chain_table.len() - 1);
+            }
             if drop > 0 {
                 self.history.copy_within(drop..self.filled, 0);
                 self.block_start = self.block_start.saturating_sub(drop);
@@ -161,9 +229,15 @@ impl HashMatcher {
                 self.filled -= drop;
                 // Positions before the new start of the history saturate to 0, which is a valid
                 // (if mostly useless) hint.
-                for pos in self.table.iter_mut().chain(self.long_table.iter_mut()) {
+                for pos in self
+                    .table
+                    .iter_mut()
+                    .chain(self.long_table.iter_mut())
+                    .chain(self.chain_table.iter_mut())
+                {
                     *pos = pos.saturating_sub(drop as u32);
                 }
+                self.next_to_insert = self.next_to_insert.saturating_sub(drop);
             }
         }
         if self.history.len() < self.filled + min_len {
@@ -197,6 +271,8 @@ impl HashMatcher {
         match self.strategy {
             Strategy::Fast => self.skip_matching_with::<FastParams>(),
             Strategy::DoubleFast => self.skip_matching_with::<DoubleFastParams>(),
+            Strategy::Lazy => self.insert_into_chains::<LazyParams>(self.block_end),
+            Strategy::Lazy2 => self.insert_into_chains::<Lazy2Params>(self.block_end),
         }
     }
 
@@ -222,6 +298,8 @@ impl HashMatcher {
         match self.strategy {
             Strategy::Fast => self.start_matching_with::<FastParams>(&mut sink),
             Strategy::DoubleFast => self.start_matching_with::<DoubleFastParams>(&mut sink),
+            Strategy::Lazy => self.start_matching_lazy::<LazyParams>(&mut sink),
+            Strategy::Lazy2 => self.start_matching_lazy::<Lazy2Params>(&mut sink),
         }
     }
 
@@ -231,6 +309,185 @@ impl HashMatcher {
         match self.strategy {
             Strategy::Fast => self.start_matching_with::<FastParams>(sequences),
             Strategy::DoubleFast => self.start_matching_with::<DoubleFastParams>(sequences),
+            Strategy::Lazy => self.start_matching_lazy::<LazyParams>(sequences),
+            Strategy::Lazy2 => self.start_matching_lazy::<Lazy2Params>(sequences),
+        }
+    }
+
+    /// Adds the positions up to `end` (exclusive, as far as they can be hashed) to the hash chains
+    fn insert_into_chains<P: ChainParams>(&mut self, end: usize) {
+        let end = usize::min(end, self.block_end.saturating_sub(HASH_READ_SIZE));
+        let chain_mask = (1usize << P::CHAIN_LOG) - 1;
+        let table = &mut self.table[..1 << P::HASH_LOG];
+        let chain_table = &mut self.chain_table[..1 << P::CHAIN_LOG];
+        for pos in self.next_to_insert..end {
+            let hash = hash::<P>(&self.history, pos);
+            chain_table[pos & chain_mask] = table[hash];
+            table[hash] = pos as u32;
+        }
+        self.next_to_insert = usize::max(self.next_to_insert, end);
+    }
+
+    /// The longest match for the data at `pos` among the positions in its hash chain
+    /// (`ZSTD_HcFindBestMatch`), as length and offset. The length is 0 if there is none.
+    #[inline(always)]
+    fn find_best_match<P: ChainParams>(&mut self, pos: usize) -> (usize, usize) {
+        self.insert_into_chains::<P>(pos);
+        let window_size = 1usize << P::WINDOW_LOG;
+        let chain_size = 1usize << P::CHAIN_LOG;
+        let data = &self.history[..self.block_end];
+        let end = data.len();
+        let mut candidate = self.table[hash::<P>(data, pos)] as usize;
+        // Chain slots of positions older than this have been reused
+        let oldest_linked = pos.saturating_sub(chain_size);
+        let mut best_len = 3;
+        let mut best_offset = 0;
+        for _ in 0..1 << P::SEARCH_LOG {
+            if candidate >= pos || pos - candidate >= window_size {
+                break;
+            }
+            // Only a match longer than the best so far is interesting, so check that byte first
+            if pos + best_len < end && data[candidate + best_len] == data[pos + best_len] {
+                let len = common_prefix_len(data, candidate, pos);
+                if len > best_len {
+                    best_len = len;
+                    best_offset = pos - candidate;
+                    if pos + len == end {
+                        // Nothing can be longer
+                        break;
+                    }
+                }
+            }
+            if candidate <= oldest_linked {
+                break;
+            }
+            candidate = self.chain_table[candidate & (chain_size - 1)] as usize;
+        }
+        if best_len >= 4 {
+            (best_len, best_offset)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// The lazy strategies, following `ZSTD_compressBlock_lazy_generic` of the reference
+    /// implementation: after finding a match, the next one or two positions are searched too,
+    /// and a match found there is taken instead if it is worth more than its longer literals
+    /// and offset cost.
+    fn start_matching_lazy<P: ChainParams>(&mut self, sink: &mut impl SequenceSink) {
+        let window_size = 1usize << P::WINDOW_LOG;
+        let block_start = self.block_start;
+        let end = self.block_end;
+        let limit = end.saturating_sub(HASH_READ_SIZE);
+        let offset_valid = |offset: usize, pos: usize| offset <= pos && offset < window_size;
+        // The cost of an offset in bits, roughly (`ZSTD_highbit32` of the offset value)
+        let offset_cost =
+            |offset_value: usize| (usize::BITS - 1 - offset_value.leading_zeros()) as isize;
+        // Offset values: 1 for the most recent offset, the offset + 3 for others
+        const REPEAT: usize = 1;
+
+        let mut anchor = block_start;
+        let mut pos = block_start;
+        while pos < limit {
+            let rep = self.recent_offsets[0];
+            let data = &self.history[..end];
+            // The match found so far: start, length, offset and offset value
+            let mut match_len = 0;
+            let mut start = pos + 1;
+            let mut offset = rep;
+            let mut offset_value = REPEAT;
+            if offset_valid(rep, pos + 1)
+                && read_u32(data, pos + 1 - rep) == read_u32(data, pos + 1)
+            {
+                match_len = 4 + common_prefix_len(data, pos + 1 + 4 - rep, pos + 1 + 4);
+            }
+            let (len, found_offset) = self.find_best_match::<P>(pos);
+            if len > match_len {
+                match_len = len;
+                start = pos;
+                offset = found_offset;
+                offset_value = found_offset + 3;
+            }
+            if match_len < 4 {
+                // No match, step ahead faster the longer we did not find one
+                pos += ((pos - anchor) >> P::SEARCH_STRENGTH) + 1;
+                continue;
+            }
+
+            // Look for a better match at the next positions
+            'lazy: while pos < limit {
+                for depth in 1..=P::DEPTH {
+                    if depth > 1 && pos >= limit {
+                        break 'lazy;
+                    }
+                    pos += 1;
+                    let data = &self.history[..end];
+                    let rep = self.recent_offsets[0];
+                    let (rep_weight, rep_bonus, search_bonus) =
+                        if depth == 1 { (3, 1, 4) } else { (4, 1, 7) };
+                    if offset_valid(rep, pos) && read_u32(data, pos) == read_u32(data, pos - rep) {
+                        let rep_len = 4 + common_prefix_len(data, pos + 4 - rep, pos + 4);
+                        let gain_rep = (rep_len * rep_weight) as isize;
+                        let gain_current = (match_len * rep_weight) as isize
+                            - offset_cost(offset_value)
+                            + rep_bonus;
+                        if gain_rep > gain_current {
+                            match_len = rep_len;
+                            start = pos;
+                            offset = rep;
+                            offset_value = REPEAT;
+                        }
+                    }
+                    let (len, found_offset) = self.find_best_match::<P>(pos);
+                    if len >= 4 {
+                        let gain_found = (len * 4) as isize - offset_cost(found_offset + 3);
+                        let gain_current =
+                            (match_len * 4) as isize - offset_cost(offset_value) + search_bonus;
+                        if gain_found > gain_current {
+                            match_len = len;
+                            start = pos;
+                            offset = found_offset;
+                            offset_value = found_offset + 3;
+                            // Search on from here
+                            continue 'lazy;
+                        }
+                    }
+                }
+                break;
+            }
+
+            let data = &self.history[..end];
+            if offset_value != REPEAT {
+                // Grow the match towards the front
+                while start > anchor
+                    && start > offset
+                    && data[start - 1] == data[start - 1 - offset]
+                {
+                    start -= 1;
+                    match_len += 1;
+                }
+                self.recent_offsets = [offset, self.recent_offsets[0]];
+            }
+            sink.sequence(data, anchor, start, offset, match_len);
+            pos = start + match_len;
+            anchor = pos;
+
+            // Data often continues to match at the second most recent offset right after a match
+            while pos <= limit {
+                let rep = self.recent_offsets[1];
+                if !offset_valid(rep, pos) || read_u32(data, pos - rep) != read_u32(data, pos) {
+                    break;
+                }
+                let match_len = 4 + common_prefix_len(data, pos + 4 - rep, pos + 4);
+                self.recent_offsets.swap(0, 1);
+                sink.sequence(data, pos, pos, rep, match_len);
+                pos += match_len;
+                anchor = pos;
+            }
+        }
+
+        if anchor < end {
+            sink.literals(&self.history[..end], anchor);
         }
     }
 
@@ -510,7 +767,12 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    const STRATEGIES: [Strategy; 2] = [Strategy::Fast, Strategy::DoubleFast];
+    const STRATEGIES: [Strategy; 4] = [
+        Strategy::Fast,
+        Strategy::DoubleFast,
+        Strategy::Lazy,
+        Strategy::Lazy2,
+    ];
 
     /// Runs the matcher over `blocks` and rebuilds the data from the sequences, like a decoder would
     fn roundtrip(strategy: Strategy, blocks: &[&[u8]]) -> Vec<(usize, usize, usize)> {

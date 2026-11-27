@@ -63,6 +63,8 @@ fuzz_target!(|data: &[u8]| {
         CompressionLevel::Uncompressed,
         CompressionLevel::Fastest,
         CompressionLevel::Default,
+        CompressionLevel::Better,
+        CompressionLevel::Best,
     ] {
         let mut input = data;
         let compressed = encode_ruzstd(&mut input, level);

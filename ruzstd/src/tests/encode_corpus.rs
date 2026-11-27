@@ -149,6 +149,8 @@ fn test_encode_corpus_files_compressed_our_decompressor() {
         for level in [
             crate::encoding::CompressionLevel::Fastest,
             crate::encoding::CompressionLevel::Default,
+            crate::encoding::CompressionLevel::Better,
+            crate::encoding::CompressionLevel::Best,
         ] {
             let mut compressed_file: Vec<u8> = Vec::new();
             let mut compressor = FrameCompressor::new(level);
@@ -210,6 +212,8 @@ fn test_encode_corpus_files_compressed_original_decompressor() {
         for level in [
             crate::encoding::CompressionLevel::Fastest,
             crate::encoding::CompressionLevel::Default,
+            crate::encoding::CompressionLevel::Better,
+            crate::encoding::CompressionLevel::Best,
         ] {
             let mut compressed_file: Vec<u8> = Vec::new();
             let mut compressor = FrameCompressor::new(level);

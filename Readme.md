@@ -34,8 +34,8 @@ On the compression side:
   - [x] Uncompressed
   - [x] Fastest (roughly level 1)
   - [x] Default (roughly level 3)
-  - [ ] Better (roughly level 7)
-  - [ ] Best (roughly level 11)
+  - [x] Better (roughly level 7)
+  - [x] Best (roughly level 11)
 - [x] Checksums
 - [x] Multithreaded compression of large inputs (`compress_to_vec_parallel`)
 - [ ] Dictionaries

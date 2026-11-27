@@ -9,8 +9,12 @@
 pub(crate) enum SplitLevel {
     /// Only compare the borders and the middle of the block (used with the fast strategy)
     Borders,
-    /// Compare fingerprints of 8 KiB chunks (used with the double fast strategy)
+    /// Compare fingerprints of 8 KiB chunks, sampling every 43rd byte (used with the double fast strategy)
     Chunks,
+    /// Like [`SplitLevel::Chunks`], but sampling every 11th pair of bytes (used with the lazy strategy)
+    FineChunks,
+    /// Like [`SplitLevel::Chunks`], but sampling every 5th pair of bytes (used with the lazy2 strategy)
+    FinerChunks,
 }
 
 /// Only full blocks of this size are split
@@ -21,26 +25,29 @@ const THRESHOLD_BASE: u64 = THRESHOLD_PENALTY_RATE - 2;
 const THRESHOLD_PENALTY: u64 = 3;
 const CHUNK_SIZE: usize = 8 * 1024;
 const SEGMENT_SIZE: usize = 512;
-/// With [`SplitLevel::Chunks`] every this many bytes are sampled
-const SAMPLING_RATE: usize = 43;
+/// The largest table of events a fingerprint uses
+const MAX_HASH_LOG: u32 = 10;
 
-/// How often each byte value occurs in some part of the data
+/// How often each byte value (or hash of two bytes) occurs in some part of the data
 struct Fingerprint {
-    events: [u32; 256],
+    events: [u32; 1 << MAX_HASH_LOG],
+    /// Only the first `1 << hash_log` events are used
+    hash_log: u32,
     num_events: u64,
 }
 
 impl Fingerprint {
-    fn new() -> Self {
+    fn new(hash_log: u32) -> Self {
         Self {
-            events: [0; 256],
+            events: [0; 1 << MAX_HASH_LOG],
+            hash_log,
             num_events: 0,
         }
     }
 
     /// How often each byte value occurs in `data` (`HIST_add`)
     fn histogram(data: &[u8]) -> Self {
-        let mut fingerprint = Self::new();
+        let mut fingerprint = Self::new(8);
         for &byte in data {
             fingerprint.events[byte as usize] += 1;
         }
@@ -48,21 +55,30 @@ impl Fingerprint {
         fingerprint
     }
 
-    /// Fingerprint of every `sampling_rate`-th byte of `data`, counted exactly like
-    /// `recordFingerprint_generic` does for a hash of one byte
-    fn sampled(data: &[u8], sampling_rate: usize) -> Self {
-        // The reference implementation hashes two bytes, so it stops one byte before the end
+    /// Fingerprint of every `sampling_rate`-th position of `data`, counted exactly like
+    /// `recordFingerprint_generic`: with a `hash_log` of 8 the byte at the position counts,
+    /// otherwise a hash of the two bytes there.
+    fn sampled(data: &[u8], sampling_rate: usize, hash_log: u32) -> Self {
+        // Two bytes are read, so the last position is one before the end
         let limit = data.len() - 1;
-        let mut fingerprint = Self::new();
-        for &byte in data[..limit].iter().step_by(sampling_rate) {
-            fingerprint.events[byte as usize] += 1;
+        let mut fingerprint = Self::new(hash_log);
+        for pos in (0..limit).step_by(sampling_rate) {
+            let event = if hash_log == 8 {
+                data[pos] as usize
+            } else {
+                const KNUTH: u32 = 0x9e37_79b9;
+                let pair = u16::from_le_bytes([data[pos], data[pos + 1]]) as u32;
+                (pair.wrapping_mul(KNUTH) >> (32 - hash_log)) as usize
+            };
+            fingerprint.events[event] += 1;
         }
         fingerprint.num_events = (limit / sampling_rate) as u64;
         fingerprint
     }
 
     fn merge(&mut self, other: &Self) {
-        for (event, other) in self.events.iter_mut().zip(&other.events) {
+        let used = 1 << self.hash_log;
+        for (event, other) in self.events[..used].iter_mut().zip(&other.events[..used]) {
             *event += other;
         }
         self.num_events += other.num_events;
@@ -70,9 +86,10 @@ impl Fingerprint {
 
     /// How different the distributions are, scaled by the number of events of both
     fn distance(&self, other: &Self) -> u64 {
-        self.events
+        let used = 1 << self.hash_log;
+        self.events[..used]
             .iter()
-            .zip(&other.events)
+            .zip(&other.events[..used])
             .map(|(&a, &b)| {
                 (a as i64 * other.num_events as i64 - b as i64 * self.num_events as i64)
                     .unsigned_abs()
@@ -94,17 +111,19 @@ pub(crate) fn split_point(block: &[u8], level: SplitLevel) -> usize {
     assert_eq!(block.len(), SPLIT_BLOCK_SIZE);
     match level {
         SplitLevel::Borders => split_from_borders(block),
-        SplitLevel::Chunks => split_by_chunks(block),
+        SplitLevel::Chunks => split_by_chunks(block, 43, 8),
+        SplitLevel::FineChunks => split_by_chunks(block, 11, 9),
+        SplitLevel::FinerChunks => split_by_chunks(block, 5, 10),
     }
 }
 
 /// `ZSTD_splitBlock_byChunks`: ends the block before the first chunk that looks different
 /// from all chunks before it
-fn split_by_chunks(block: &[u8]) -> usize {
-    let mut past = Fingerprint::sampled(&block[..CHUNK_SIZE], SAMPLING_RATE);
+fn split_by_chunks(block: &[u8], sampling_rate: usize, hash_log: u32) -> usize {
+    let mut past = Fingerprint::sampled(&block[..CHUNK_SIZE], sampling_rate, hash_log);
     let mut penalty = THRESHOLD_PENALTY;
     for pos in (CHUNK_SIZE..block.len()).step_by(CHUNK_SIZE) {
-        let new = Fingerprint::sampled(&block[pos..pos + CHUNK_SIZE], SAMPLING_RATE);
+        let new = Fingerprint::sampled(&block[pos..pos + CHUNK_SIZE], sampling_rate, hash_log);
         if past.differs(&new, penalty) {
             return pos;
         }
@@ -172,7 +191,12 @@ mod tests {
 
     #[test]
     fn uniform_blocks_are_not_split() {
-        for level in [SplitLevel::Borders, SplitLevel::Chunks] {
+        for level in [
+            SplitLevel::Borders,
+            SplitLevel::Chunks,
+            SplitLevel::FineChunks,
+            SplitLevel::FinerChunks,
+        ] {
             assert_eq!(
                 split_point(&text(SPLIT_BLOCK_SIZE), level),
                 SPLIT_BLOCK_SIZE

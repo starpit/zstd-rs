@@ -160,6 +160,8 @@ fn compress_job(
     }
     let split_level = match level {
         CompressionLevel::Fastest => SplitLevel::Borders,
+        CompressionLevel::Better => SplitLevel::FineChunks,
+        CompressionLevel::Best => SplitLevel::FinerChunks,
         _ => SplitLevel::Chunks,
     };
     // How many bytes the job's blocks saved so far. Like the reference implementation, blocks

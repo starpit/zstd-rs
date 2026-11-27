@@ -9,6 +9,8 @@ fuzz_target!(|data: &[u8]| {
         CompressionLevel::Uncompressed,
         CompressionLevel::Fastest,
         CompressionLevel::Default,
+        CompressionLevel::Better,
+        CompressionLevel::Best,
     ] {
         let output = compress_to_vec(data, level);
 

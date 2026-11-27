@@ -4,6 +4,7 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Implement `CompressionLevel::Better` and `CompressionLevel::Best`, using hash chains with lazy matching like zstd's levels 7 and 11
 * Implement `CompressionLevel::Default`, using a "double fast" matcher with a 2 MiB window like zstd's level 3
 * Add `compress_to_vec_parallel`, which compresses large inputs on multiple threads into a single frame (with the `std` feature)
 * Like zstd, end blocks early where the statistics of the data change (`Fastest` and `Default`, needs a matcher with an input buffer)

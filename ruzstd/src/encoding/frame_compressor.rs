@@ -156,6 +156,8 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         let split_level = match self.compression_level {
             CompressionLevel::Fastest => Some(SplitLevel::Borders),
             CompressionLevel::Default => Some(SplitLevel::Chunks),
+            CompressionLevel::Better => Some(SplitLevel::FineChunks),
+            CompressionLevel::Best => Some(SplitLevel::FinerChunks),
             _ => None,
         };
         const MAX_BLOCK: usize = MAX_BLOCK_SIZE as usize;
@@ -243,14 +245,14 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                         None => output.extend_from_slice(self.state.matcher.get_last_space()),
                     }
                 }
-                CompressionLevel::Fastest | CompressionLevel::Default => {
+                CompressionLevel::Fastest
+                | CompressionLevel::Default
+                | CompressionLevel::Better
+                | CompressionLevel::Best => {
                     if let Some(space) = space {
                         self.state.matcher.commit_space(space);
                     }
                     compress_matched(&mut self.state, last_block, output)
-                }
-                CompressionLevel::Better | CompressionLevel::Best => {
-                    unimplemented!();
                 }
             }
             savings += block_len as i64 - (output.len() - output_before) as i64;
@@ -569,6 +571,8 @@ mod tests {
                     for level in [
                         crate::encoding::CompressionLevel::Fastest,
                         crate::encoding::CompressionLevel::Default,
+                        crate::encoding::CompressionLevel::Better,
+                        crate::encoding::CompressionLevel::Best,
                     ] {
                         let mut input = data;
                         let compressed = encode_ruzstd_compressed(&mut input, level);

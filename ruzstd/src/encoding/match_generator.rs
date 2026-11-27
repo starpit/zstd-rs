@@ -38,9 +38,9 @@ impl Matcher for MatchGeneratorDriver {
     fn reset(&mut self, level: CompressionLevel) {
         let strategy = match level {
             CompressionLevel::Uncompressed | CompressionLevel::Fastest => Strategy::Fast,
-            CompressionLevel::Default | CompressionLevel::Better | CompressionLevel::Best => {
-                Strategy::DoubleFast
-            }
+            CompressionLevel::Default => Strategy::DoubleFast,
+            CompressionLevel::Better => Strategy::Lazy,
+            CompressionLevel::Best => Strategy::Lazy2,
         };
         self.matcher.reset(strategy);
     }

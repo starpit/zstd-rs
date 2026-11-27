@@ -66,11 +66,11 @@ pub enum CompressionLevel {
     Default,
     /// This level is roughly equivalent to Zstd level 7.
     ///
-    /// UNIMPLEMENTED
+    /// Uses a 2 MiB window, so the decoder needs that much memory.
     Better,
     /// This level is roughly equivalent to Zstd level 11.
     ///
-    /// UNIMPLEMENTED
+    /// Uses a 4 MiB window, so the decoder needs that much memory.
     Best,
 }
 
