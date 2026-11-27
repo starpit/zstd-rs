@@ -785,6 +785,15 @@ fn common_prefix_len(data: &[u8], a: usize, b: usize) -> usize {
     debug_assert!(a < b);
     let max = data.len().saturating_sub(b);
     let mut len = 0;
+    // 16 bytes at a time for long matches
+    while len + 16 <= max {
+        let read = |pos: usize| u128::from_le_bytes(data[pos..pos + 16].try_into().unwrap());
+        let diff = read(a + len) ^ read(b + len);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() / 8) as usize;
+        }
+        len += 16;
+    }
     while len + 8 <= max {
         let diff = read_u64(data, a + len) ^ read_u64(data, b + len);
         if diff != 0 {
