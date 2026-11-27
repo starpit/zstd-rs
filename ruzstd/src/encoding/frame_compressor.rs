@@ -105,7 +105,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             uncompressed_data: None,
             compressed_data: None,
             compression_level,
-            state: CompressState::new(MatchGeneratorDriver::new(1024 * 128, 1)),
+            state: CompressState::new(MatchGeneratorDriver::new(1024 * 128)),
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
         }

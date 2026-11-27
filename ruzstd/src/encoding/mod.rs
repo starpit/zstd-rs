@@ -2,8 +2,8 @@
 
 pub(crate) mod block_header;
 pub(crate) mod blocks;
-mod double_fast;
 pub(crate) mod frame_header;
+mod hash_matcher;
 pub(crate) mod match_generator;
 pub(crate) mod util;
 
@@ -50,6 +50,8 @@ pub enum CompressionLevel {
     /// it in a Zstandard frame.
     Uncompressed,
     /// This level is roughly equivalent to Zstd compression level 1
+    ///
+    /// Uses a 512 KiB window, so the decoder needs that much memory.
     Fastest,
     /// This level is roughly equivalent to Zstd level 3,
     /// or the one used by the official compressor when no level

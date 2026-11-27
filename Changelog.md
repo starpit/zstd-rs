@@ -5,6 +5,7 @@ This document records the changes made between versions, starting with version 0
 # After 0.9.1 (Current)
 
 * Implement `CompressionLevel::Default`, using a "double fast" matcher with a 2 MiB window like zstd's level 3
+* Rewrite the `Fastest` matcher after zstd's level 1 "fast" strategy with a 512 KiB window: several times faster, especially on incompressible data, and compresses better
 * Improve compression at all levels:
   * Use repeat offsets
   * Build actual (length limited) Huffman codes for literals
