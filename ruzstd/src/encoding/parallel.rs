@@ -15,7 +15,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    frame_compressor::CompressState, frame_header::FrameHeader, levels::compress_matched,
+    block_splitter::{split_point, SplitLevel, SPLIT_BLOCK_SIZE},
+    frame_compressor::CompressState,
+    frame_header::FrameHeader,
+    levels::compress_matched,
     CompressionLevel, MatchGeneratorDriver, Matcher,
 };
 use crate::common::MAX_BLOCK_SIZE;
@@ -29,10 +32,12 @@ const OVERLAP_DIVISOR: usize = 8;
 
 /// Compresses `data` into a single frame using up to `threads` threads.
 ///
-/// The output differs from [`super::compress_to_vec`] for inputs larger than one job
-/// (4 times the window size: 2 MiB for [`CompressionLevel::Fastest`], 8 MiB for
-/// [`CompressionLevel::Default`]): blocks after a job border can't refer to the entropy tables
-/// and repeat offsets of the blocks before it. Smaller inputs are compressed on the calling thread.
+/// Inputs larger than one job (4 times the window size: 2 MiB for [`CompressionLevel::Fastest`],
+/// 8 MiB for [`CompressionLevel::Default`]) are split into jobs that are compressed in parallel.
+/// Blocks after a job border can't refer to the entropy tables and repeat offsets of the blocks
+/// before it, which costs a little compression. Like the reference implementation, blocks are
+/// also ended early where the statistics of the data change, which [`super::compress_to_vec`]
+/// doesn't do yet, so the output differs from it. It doesn't depend on the number of threads.
 ///
 /// ```rust
 /// use ruzstd::encoding::{compress_to_vec_parallel, CompressionLevel};
@@ -153,12 +158,27 @@ fn compress_job(
         .serialize(&mut output);
         return output;
     }
-    let num_blocks = job.len().div_ceil(MAX_BLOCK_SIZE as usize);
-    for (idx, block) in job.chunks(MAX_BLOCK_SIZE as usize).enumerate() {
+    let split_level = match level {
+        CompressionLevel::Fastest => SplitLevel::Borders,
+        _ => SplitLevel::Chunks,
+    };
+    // How many bytes the job's blocks saved so far. Like the reference implementation, blocks
+    // are only split once compression has proven to save something.
+    let mut savings: i64 = 0;
+    let mut pos = 0;
+    while pos < job.len() {
+        let mut block_len = usize::min(MAX_BLOCK_SIZE as usize, job.len() - pos);
+        if block_len == SPLIT_BLOCK_SIZE && savings >= 3 {
+            block_len = split_point(&job[pos..pos + block_len], split_level);
+        }
         let mut space = state.matcher.get_next_space();
         space.clear();
-        space.extend_from_slice(block);
-        compress_matched(state, last_job && idx + 1 == num_blocks, space, &mut output);
+        space.extend_from_slice(&job[pos..pos + block_len]);
+        let output_before = output.len();
+        let last_block = last_job && pos + block_len == job.len();
+        compress_matched(state, last_block, space, &mut output);
+        savings += block_len as i64 - (output.len() - output_before) as i64;
+        pos += block_len;
     }
     output
 }
@@ -209,15 +229,38 @@ mod tests {
     }
 
     #[test]
-    fn small_inputs_match_the_single_threaded_output() {
+    fn small_inputs_roundtrip() {
         for level in [CompressionLevel::Fastest, CompressionLevel::Default] {
             for len in [0, 1, 1000, 300_000] {
-                let data = text_like(len, len as u64 + 1);
-                assert_eq!(
-                    assert_roundtrip(&data, level, 4),
-                    crate::encoding::compress_to_vec(data.as_slice(), level),
-                );
+                assert_roundtrip(&text_like(len, len as u64 + 1), level, 4);
             }
+        }
+    }
+
+    #[test]
+    fn blocks_are_split_where_the_data_changes() {
+        // Alternating text and incompressible data in pieces that don't line up with blocks
+        let mut data = Vec::new();
+        let mut state = 0x1234_5678u32;
+        for round in 0..20 {
+            data.extend(text_like(50_000 + round * 3_000, round as u64 + 1));
+            data.extend((0..30_000).map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            }));
+        }
+        for level in [CompressionLevel::Fastest, CompressionLevel::Default] {
+            let parallel = assert_roundtrip(&data, level, 2);
+            let unsplit = crate::encoding::compress_to_vec(data.as_slice(), level);
+            assert!(
+                parallel.len() < unsplit.len(),
+                "{:?}: {} >= {}",
+                level,
+                parallel.len(),
+                unsplit.len()
+            );
         }
     }
 

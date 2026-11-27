@@ -5,7 +5,7 @@ This document records the changes made between versions, starting with version 0
 # After 0.9.1 (Current)
 
 * Implement `CompressionLevel::Default`, using a "double fast" matcher with a 2 MiB window like zstd's level 3
-* Add `compress_to_vec_parallel`, which compresses large inputs on multiple threads into a single frame (with the `std` feature)
+* Add `compress_to_vec_parallel`, which compresses large inputs on multiple threads into a single frame (with the `std` feature). Like zstd, it ends blocks early where the statistics of the data change.
 * Add `Matcher::start_matching_into` and `BlockSequences`, so matchers can hand over sequences without a callback (the default implementation uses `start_matching`)
 * Rewrite the `Fastest` matcher after zstd's level 1 "fast" strategy with a 512 KiB window: several times faster, especially on incompressible data, and compresses better
 * Improve compression at all levels:

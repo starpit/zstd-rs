@@ -1,6 +1,8 @@
 //! Structures and utilities used for compressing/encoding data into the Zstd format.
 
 pub(crate) mod block_header;
+#[cfg(feature = "std")]
+mod block_splitter;
 pub(crate) mod blocks;
 pub(crate) mod frame_header;
 mod hash_matcher;
