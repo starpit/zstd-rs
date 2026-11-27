@@ -174,6 +174,15 @@ impl<'s> BitReaderReversed<'s> {
     }
 
     /// Consume `n` bits from the source.
+    /// The bits that were not consumed yet, starting at the highest bit. Valid after a refill,
+    /// while fewer than 64 bits are consumed. Together with [`BitReaderReversed::consume`] this
+    /// lets a loop keep the bits in a register and shift them out itself.
+    #[inline(always)]
+    pub fn aligned_bits(&self) -> u64 {
+        debug_assert!(self.bits_consumed < 64);
+        self.bit_container << self.bits_consumed
+    }
+
     #[inline(always)]
     pub fn consume(&mut self, n: u8) {
         self.bits_consumed += n;

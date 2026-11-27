@@ -154,18 +154,42 @@ impl HuffmanTable {
         let [br0, br1, br2, br3] = brs;
         let common = out0.len().min(out1.len()).min(out2.len()).min(out3.len());
 
+        // Between refills each stream's bits stay left aligned in a register: the next symbol
+        // is indexed by the top `max_bits` bits and its code is shifted out. Like the fast loop
+        // of the reference implementation this keeps the chain from one symbol to the next short.
+        let shift = 64 - max_bits as u32;
+        let table = self.decode.as_slice();
         let mut i = 0;
         while i + per_refill <= common {
             br0.ensure_bits(56);
             br1.ensure_bits(56);
             br2.ensure_bits(56);
             br3.ensure_bits(56);
-            for j in i..i + per_refill {
-                out0[j] = self.decode_symbol_from(br0);
-                out1[j] = self.decode_symbol_from(br1);
-                out2[j] = self.decode_symbol_from(br2);
-                out3[j] = self.decode_symbol_from(br3);
+            let mut bits = [
+                br0.aligned_bits(),
+                br1.aligned_bits(),
+                br2.aligned_bits(),
+                br3.aligned_bits(),
+            ];
+            let mut consumed = [0u8; 4];
+            macro_rules! decode_symbol {
+                ($stream:expr, $out:expr, $j:expr) => {
+                    let entry = table[(bits[$stream] >> shift) as usize];
+                    bits[$stream] <<= entry.num_bits;
+                    consumed[$stream] += entry.num_bits;
+                    $out[$j] = entry.symbol;
+                };
             }
+            for j in i..i + per_refill {
+                decode_symbol!(0, out0, j);
+                decode_symbol!(1, out1, j);
+                decode_symbol!(2, out2, j);
+                decode_symbol!(3, out3, j);
+            }
+            br0.consume(consumed[0]);
+            br1.consume(consumed[1]);
+            br2.consume(consumed[2]);
+            br3.consume(consumed[3]);
             i += per_refill;
         }
 
