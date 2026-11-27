@@ -62,6 +62,11 @@ impl<'t> HuffmanDecoder<'t> {
 /// A Huffman decoding table contains a list of Huffman prefix codes and their associated values
 pub struct HuffmanTable {
     decode: Vec<Entry>,
+    /// The same table with up to two symbols per entry (like `HUF_DEltX2` in libzstd), see
+    /// [`HuffmanTable::build_double_table`]
+    decode2: Vec<DoubleEntry>,
+    /// Whether decoding with `decode2` is expected to be faster
+    use_double: bool,
     /// The weight of a symbol is the number of occurences in a table.
     /// This value is used in constructing a binary tree referred to as
     /// a Huffman tree. Once this tree is constructed, it can be used to build the
@@ -84,6 +89,8 @@ impl HuffmanTable {
     pub fn new() -> HuffmanTable {
         HuffmanTable {
             decode: Vec::new(),
+            decode2: Vec::new(),
+            use_double: false,
 
             weights: Vec::with_capacity(256),
             max_num_bits: 0,
@@ -99,6 +106,8 @@ impl HuffmanTable {
     pub fn reinit_from(&mut self, other: &Self) {
         self.reset();
         self.decode.extend_from_slice(&other.decode);
+        self.decode2.extend_from_slice(&other.decode2);
+        self.use_double = other.use_double;
         self.weights.extend_from_slice(&other.weights);
         self.max_num_bits = other.max_num_bits;
         self.bits.extend_from_slice(&other.bits);
@@ -109,6 +118,8 @@ impl HuffmanTable {
     /// Completely empty the table of all data.
     pub fn reset(&mut self) {
         self.decode.clear();
+        self.decode2.clear();
+        self.use_double = false;
         self.weights.clear();
         self.max_num_bits = 0;
         self.bits.clear();
@@ -129,12 +140,194 @@ impl HuffmanTable {
         entry.symbol
     }
 
-    /// Decode exactly `out.len()` symbols from `br` into `out`.
-    pub(crate) fn decode_stream(&self, br: &mut BitReaderReversed<'_>, out: &mut [u8]) {
+    /// Decode exactly `out.len()` symbols from `br` into `out`, one symbol per lookup.
+    fn decode_stream_single(&self, br: &mut BitReaderReversed<'_>, out: &mut [u8]) {
         for byte in out {
             br.ensure_bits(self.max_num_bits);
             *byte = self.decode_symbol_from(br);
         }
+    }
+
+    /// How many entries of the table with two symbols per entry would decode two symbols.
+    ///
+    /// Every index is equally likely to be looked up (for codes that fit the data), so this
+    /// share of the entries is the share of lookups that would decode two symbols. A code of
+    /// `n1` bits covers `1 << (max_bits - n1)` entries, in which the codes of at most
+    /// `max_bits - n1` bits fit after it.
+    fn double_share(&self) -> usize {
+        let max_bits = self.max_num_bits as usize;
+        let mut doubles = 0;
+        for n1 in 1..=max_bits {
+            let left = max_bits - n1;
+            let fitting: usize = (1..=left)
+                .map(|n2| self.bit_ranks[n2] as usize * (1 << (left - n2)))
+                .sum();
+            doubles += self.bit_ranks[n1] as usize * fitting;
+        }
+        doubles
+    }
+
+    /// Builds `decode2` from `decode`: an entry decodes the symbol of `decode` at its index and,
+    /// if the next code fits in the bits that are left of the index, that symbol too. The bits
+    /// consumed are the same as decoding the symbols one at a time.
+    fn build_double_table(&mut self) {
+        let max_bits = self.max_num_bits;
+        let mask = self.decode.len() - 1;
+        let decode = &self.decode;
+        self.decode2.clear();
+        self.decode2
+            .extend(decode.iter().enumerate().map(|(idx, first)| {
+                let second = decode[(idx << first.num_bits) & mask];
+                if first.num_bits + second.num_bits <= max_bits {
+                    DoubleEntry {
+                        symbols: [first.symbol, second.symbol],
+                        num_bits: first.num_bits + second.num_bits,
+                        length: 2,
+                    }
+                } else {
+                    DoubleEntry {
+                        symbols: [first.symbol, 0],
+                        num_bits: first.num_bits,
+                        length: 1,
+                    }
+                }
+            }));
+        self.use_double = true;
+    }
+
+    /// Chooses the table with one or two symbols per entry, regardless of which is expected to
+    /// be faster. Checks that the predicted share of entries with two symbols is right.
+    #[cfg(any(test, feature = "fuzz_exports"))]
+    pub fn force_double(&mut self, double: bool) {
+        if self.decode2.is_empty() {
+            self.build_double_table();
+        }
+        let doubles = self.decode2.iter().filter(|e| e.length == 2).count();
+        assert_eq!(doubles, self.double_share());
+        self.use_double = double;
+    }
+
+    /// Decode exactly `outs[i].len()` symbols from `brs[i]` into `outs[i]`, for all four streams,
+    /// with whichever table is expected to be faster.
+    pub(crate) fn decode_4_streams(
+        &self,
+        brs: &mut [BitReaderReversed<'_>; 4],
+        outs: [&mut [u8]; 4],
+    ) {
+        if self.use_double {
+            self.decode_4_streams_double(brs, outs);
+        } else {
+            self.decode_4_streams_single(brs, outs);
+        }
+    }
+
+    /// Decode exactly `out.len()` symbols from `br` into `out`, with whichever table is expected
+    /// to be faster.
+    pub(crate) fn decode_stream(&self, br: &mut BitReaderReversed<'_>, out: &mut [u8]) {
+        if self.use_double {
+            self.decode_stream_double(br, out);
+        } else {
+            self.decode_stream_single(br, out);
+        }
+    }
+
+    /// Like [`HuffmanTable::decode_stream_single`], with up to two symbols per lookup
+    fn decode_stream_double(&self, br: &mut BitReaderReversed<'_>, out: &mut [u8]) {
+        let table = self.decode2.as_slice();
+        let mut pos = 0;
+        // Each lookup writes two bytes, the second one is overwritten later if only one symbol
+        // was decoded
+        while out.len() - pos >= 2 {
+            br.ensure_bits(self.max_num_bits);
+            let entry = table[br.peek_bits(self.max_num_bits) as usize];
+            br.consume(entry.num_bits);
+            out[pos..pos + 2].copy_from_slice(&entry.symbols);
+            pos += entry.length as usize;
+        }
+        if pos < out.len() {
+            br.ensure_bits(self.max_num_bits);
+            out[pos] = self.decode_symbol_from(br);
+        }
+    }
+
+    /// Like [`HuffmanTable::decode_4_streams_single`], with up to two symbols per lookup (like
+    /// `HUF_decompress4X2` in libzstd). The streams advance at different speeds, so the loop
+    /// runs while each has room for 5 lookups of two bytes; each stream finishes on its own.
+    fn decode_4_streams_double(&self, brs: &mut [BitReaderReversed<'_>; 4], outs: [&mut [u8]; 4]) {
+        const LOOKUPS_PER_REFILL: usize = 56 / MAX_MAX_NUM_BITS as usize;
+        const MAX_BYTES_PER_REFILL: usize = 2 * LOOKUPS_PER_REFILL;
+        let max_bits = self.max_num_bits;
+        let table = self.decode2.as_slice();
+        // The symbols are looked up by `max_bits` bits, which can't index past the table
+        assert!(max_bits > 0 && max_bits <= MAX_MAX_NUM_BITS);
+        assert_eq!(table.len(), 1 << max_bits);
+        let shift = 64 - max_bits as u32;
+        let [out0, out1, out2, out3] = outs;
+        // Where each stream writes next, and where its output ends
+        let range = |out: &mut [u8]| {
+            let range = out.as_mut_ptr_range();
+            (range.start, range.end)
+        };
+        let ((mut op0, end0), (mut op1, end1), (mut op2, end2), (mut op3, end3)) =
+            (range(out0), range(out1), range(out2), range(out3));
+        let room = |op: *mut u8, end: *mut u8| end as usize - op as usize;
+        let [br0, br1, br2, br3] = brs;
+
+        while room(op0, end0) >= MAX_BYTES_PER_REFILL
+            && room(op1, end1) >= MAX_BYTES_PER_REFILL
+            && room(op2, end2) >= MAX_BYTES_PER_REFILL
+            && room(op3, end3) >= MAX_BYTES_PER_REFILL
+        {
+            br0.ensure_bits(56);
+            br1.ensure_bits(56);
+            br2.ensure_bits(56);
+            br3.ensure_bits(56);
+            // A 1 below the bits (the lowest bit is never looked up, at most 55 bits are),
+            // whose position after the lookups is the number of bits consumed (like libzstd)
+            let mut bits = [
+                br0.aligned_bits() | 1,
+                br1.aligned_bits() | 1,
+                br2.aligned_bits() | 1,
+                br3.aligned_bits() | 1,
+            ];
+            macro_rules! lookup {
+                ($stream:expr, $op:ident) => {
+                    // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
+                    // 1 << max_bits, the length of the table (asserted above)
+                    let entry = unsafe { *table.get_unchecked((bits[$stream] >> shift) as usize) };
+                    // SAFETY: at the start of the loop each stream had room for
+                    // MAX_BYTES_PER_REFILL bytes, LOOKUPS_PER_REFILL lookups advance by at most
+                    // 2 and write 2 bytes, so they stay within the stream's output
+                    unsafe {
+                        core::ptr::write_unaligned($op.cast::<[u8; 2]>(), entry.symbols);
+                        $op = $op.add(entry.length as usize);
+                    }
+                    bits[$stream] <<= entry.num_bits;
+                };
+            }
+            for _ in 0..LOOKUPS_PER_REFILL {
+                lookup!(0, op0);
+                lookup!(1, op1);
+                lookup!(2, op2);
+                lookup!(3, op3);
+            }
+            br0.consume(bits[0].trailing_zeros() as u8);
+            br1.consume(bits[1].trailing_zeros() as u8);
+            br2.consume(bits[2].trailing_zeros() as u8);
+            br3.consume(bits[3].trailing_zeros() as u8);
+        }
+
+        let done = |op: *mut u8, out: &[u8]| op as usize - out.as_ptr() as usize;
+        let (done0, done1, done2, done3) = (
+            done(op0, out0),
+            done(op1, out1),
+            done(op2, out2),
+            done(op3, out3),
+        );
+        self.decode_stream_double(br0, &mut out0[done0..]);
+        self.decode_stream_double(br1, &mut out1[done1..]);
+        self.decode_stream_double(br2, &mut out2[done2..]);
+        self.decode_stream_double(br3, &mut out3[done3..]);
     }
 
     /// Decode exactly `outs[i].len()` symbols from `brs[i]` into `outs[i]`, for all four streams.
@@ -142,11 +335,7 @@ impl HuffmanTable {
     /// The four streams are independent, so decoding them in one loop lets the CPU overlap them.
     /// After a refill at least 56 bits are available, enough for 5 symbols of at most
     /// [`MAX_MAX_NUM_BITS`] bits per stream before the next refill (like libzstd).
-    pub(crate) fn decode_4_streams(
-        &self,
-        brs: &mut [BitReaderReversed<'_>; 4],
-        outs: [&mut [u8]; 4],
-    ) {
+    fn decode_4_streams_single(&self, brs: &mut [BitReaderReversed<'_>; 4], outs: [&mut [u8]; 4]) {
         const SYMBOLS_PER_REFILL: usize = 56 / MAX_MAX_NUM_BITS as usize;
         let max_bits = self.max_num_bits;
         let table = self.decode.as_slice();
@@ -167,20 +356,20 @@ impl HuffmanTable {
             br1.ensure_bits(56);
             br2.ensure_bits(56);
             br3.ensure_bits(56);
+            // A 1 below the bits (the lowest bit is never looked up, at most 55 bits are),
+            // whose position after the lookups is the number of bits consumed (like libzstd)
             let mut bits = [
-                br0.aligned_bits(),
-                br1.aligned_bits(),
-                br2.aligned_bits(),
-                br3.aligned_bits(),
+                br0.aligned_bits() | 1,
+                br1.aligned_bits() | 1,
+                br2.aligned_bits() | 1,
+                br3.aligned_bits() | 1,
             ];
-            let mut consumed = [0u8; 4];
             macro_rules! decode_symbol {
                 ($stream:expr, $out:expr, $j:expr) => {
                     // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
                     // 1 << max_bits, the length of the table (asserted above)
                     let entry = unsafe { *table.get_unchecked((bits[$stream] >> shift) as usize) };
                     bits[$stream] <<= entry.num_bits;
-                    consumed[$stream] += entry.num_bits;
                     $out[$j] = entry.symbol;
                 };
             }
@@ -190,17 +379,17 @@ impl HuffmanTable {
                 decode_symbol!(2, out2, j);
                 decode_symbol!(3, out3, j);
             }
-            br0.consume(consumed[0]);
-            br1.consume(consumed[1]);
-            br2.consume(consumed[2]);
-            br3.consume(consumed[3]);
+            br0.consume(bits[0].trailing_zeros() as u8);
+            br1.consume(bits[1].trailing_zeros() as u8);
+            br2.consume(bits[2].trailing_zeros() as u8);
+            br3.consume(bits[3].trailing_zeros() as u8);
             i += SYMBOLS_PER_REFILL;
         }
 
-        self.decode_stream(br0, &mut out0[i..]);
-        self.decode_stream(br1, &mut out1[i..]);
-        self.decode_stream(br2, &mut out2[i..]);
-        self.decode_stream(br3, &mut out3[i..]);
+        self.decode_stream_single(br0, &mut out0[i..]);
+        self.decode_stream_single(br1, &mut out1[i..]);
+        self.decode_stream_single(br2, &mut out2[i..]);
+        self.decode_stream_single(br3, &mut out3[i..]);
     }
 
     /// Read from `source` and decode the input, populating the huffman decoding table.
@@ -211,6 +400,8 @@ impl HuffmanTable {
     /// literals section can't use a half built table.
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
         self.decode.clear();
+        self.decode2.clear();
+        self.use_double = false;
 
         let result = self
             .read_weights(source)
@@ -472,6 +663,11 @@ impl HuffmanTable {
             }
         }
 
+        if self.double_share() * DOUBLE_TABLE_MIN_SHARE.1
+            >= self.decode.len() * DOUBLE_TABLE_MIN_SHARE.0
+        {
+            self.build_double_table();
+        }
         Ok(())
     }
 }
@@ -491,6 +687,23 @@ pub struct Entry {
     /// The number of bits the prefix code occupies.
     num_bits: u8,
 }
+
+/// An entry of the table with up to two symbols per entry
+#[derive(Copy, Clone, Debug)]
+struct DoubleEntry {
+    /// The symbols decoded, the second one only counts if `length` is 2
+    symbols: [u8; 2],
+    /// The number of bits the prefix codes of the symbols occupy together
+    num_bits: u8,
+    /// How many symbols are decoded, 1 or 2
+    length: u8,
+}
+
+/// The table with two symbols per entry is used if at least this share of its entries
+/// (numerator, denominator) decode two symbols. Measured on Silesia: with 25% it is about as
+/// fast as one symbol per lookup (slightly slower on high entropy data), with 80% to 90% (text)
+/// up to 17% faster.
+const DOUBLE_TABLE_MIN_SHARE: (usize, usize) = (1, 2);
 
 /// Assert that the provided value is greater than zero, and returns the
 /// 32 - the number of leading zeros

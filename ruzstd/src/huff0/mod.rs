@@ -54,8 +54,27 @@ pub fn round_trip(data: &[u8]) {
     }
     assert_eq!(&decoded, data);
 
-    // The table based decoder must agree, and use up the stream exactly
-    let stream = &encoded[table_bytes as usize..];
+    // The table based decoders (one or two symbols per lookup) must agree, and use up the
+    // streams exactly
+    for double in [false, true] {
+        decoder_table.force_double(double);
+        check_table_decoders(
+            data,
+            &encoder_table,
+            &decoder_table,
+            &encoded[table_bytes as usize..],
+        );
+    }
+}
+
+#[cfg(any(test, feature = "fuzz_exports"))]
+fn check_table_decoders(
+    data: &[u8],
+    encoder_table: &huff0_encoder::HuffmanTable,
+    decoder_table: &HuffmanTable,
+    stream: &[u8],
+) {
+    use crate::bit_io::BitWriter;
     let mut br = crate::decoding::literals_section_decoder::init_stream(stream).unwrap();
     let mut decoded = alloc::vec![0; data.len()];
     decoder_table.decode_stream(&mut br, &mut decoded);
@@ -69,7 +88,7 @@ pub fn round_trip(data: &[u8]) {
         return;
     }
     let mut writer = BitWriter::new();
-    let mut encoder = huff0_encoder::HuffmanEncoder::new(&encoder_table, &mut writer);
+    let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, &mut writer);
     encoder.encode4x(data, false);
     let encoded = writer.dump();
     let jump1 = encoded[0] as usize + ((encoded[1] as usize) << 8);
@@ -109,6 +128,22 @@ fn roundtrip() {
         for x in 0..size {
             data.push(x as u8);
         }
+        round_trip(&data);
+    }
+
+    // Skewed data, where many entries of the table with two symbols decode two, of sizes
+    // that end the four streams at different points
+    let mut rng = 0x2545_F491u32;
+    for size in (2..3000).step_by(7) {
+        let data: Vec<u8> = (0..size)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                // Symbol k with probability about 2^-(k+1)
+                (rng | (1 << 20)).trailing_zeros() as u8
+            })
+            .collect();
         round_trip(&data);
     }
 
