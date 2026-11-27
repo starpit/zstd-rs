@@ -228,16 +228,21 @@ fn update_seq_tables(scratch: &mut FSEScratch) {
 }
 
 /// Decodes the sequence at the current states and, if `UPDATE`, moves to the next states.
-/// With `UNCHECKED`, the caller makes sure there are enough bytes left for unchecked refills.
+///
+/// # Safety
+///
+/// With `UNCHECKED`, more bytes than the sequence reads must be left before the window of `br`
+/// ([`BitReaderReversed::byte_idx`]): the refills are unchecked.
 #[inline(always)]
-fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
+unsafe fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
     br: &mut BitReaderReversed<'_>,
     tables: [&SeqTable; 3],
     states: &mut [usize; 3],
 ) -> Sequence {
     let [ll_table, ml_table, of_table] = tables;
     if UNCHECKED {
-        br.refill_unchecked();
+        // SAFETY: bytes are left before the window (see the safety section)
+        unsafe { br.refill_unchecked() };
     } else {
         br.refill();
     }
@@ -254,7 +259,8 @@ fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
         // At most 31 bits for the offset, then a refill for at most 16 + 16. No calls (to the
         // checked refill) in the unchecked loop, they would make it keep more on the stack.
         let (of_add, _, _) = br.get_bits_triple_unchecked(of.extra_bits, 0, 0);
-        br.refill_unchecked();
+        // SAFETY: as above
+        unsafe { br.refill_unchecked() };
         let (_, ml_add, ll_add) = br.get_bits_triple_unchecked(0, ml.extra_bits, ll.extra_bits);
         (of_add, ml_add, ll_add)
     } else {
@@ -267,7 +273,8 @@ fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
         // libzstd, which saves a load on the path from one state to the next).
         if of.extra_bits + ml.extra_bits + ll.extra_bits > 56 - 26 {
             if UNCHECKED {
-                br.refill_unchecked();
+                // SAFETY: as above
+                unsafe { br.refill_unchecked() };
             } else {
                 br.refill();
             }
@@ -320,7 +327,8 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     if section.num_sequences > UNROLL {
         while seq_idx < section.num_sequences - UNROLL && br.byte_idx() > MAX_BYTES_READ_PER_LOOP {
             for _ in 0..UNROLL {
-                let sequence = next_sequence::<true, true>(br, tables, &mut states);
+                // SAFETY: more than the bytes UNROLL sequences read are left
+                let sequence = unsafe { next_sequence::<true, true>(br, tables, &mut states) };
                 execute.execute(sequence)?;
             }
             seq_idx += UNROLL;
@@ -328,10 +336,11 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     }
 
     while seq_idx < section.num_sequences {
+        // SAFETY: the refills are checked
         let sequence = if seq_idx < section.num_sequences - 1 {
-            next_sequence::<false, true>(br, tables, &mut states)
+            unsafe { next_sequence::<false, true>(br, tables, &mut states) }
         } else {
-            next_sequence::<false, false>(br, tables, &mut states)
+            unsafe { next_sequence::<false, false>(br, tables, &mut states) }
         };
 
         execute.execute(sequence)?;

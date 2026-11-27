@@ -4,6 +4,9 @@ use core::convert::TryInto;
 /// back to front to decode it properly. `BitReaderReversed` provides a
 /// convenient interface to do that.
 #[derive(Clone, Copy)]
+///
+/// Invariant: the reader is new (`index == source.len()` and all 64 bits are consumed), or
+/// `index == 0`, or `index + 8 <= source.len()` (the container holds the 8 bytes at `index`).
 pub struct BitReaderReversed<'s> {
     /// The index of the last read byte in the source.
     index: usize,
@@ -44,21 +47,33 @@ impl<'s> BitReaderReversed<'s> {
         }
     }
 
-    /// This assumes that the stream still has enough bytes left to just adjust the bit_container down by the bytes consumed in the container
+    /// Moves the window down by the bytes consumed in the container, without checks.
+    ///
+    /// # Safety
+    ///
+    /// `index` must be more than 0 and at least the number of bytes consumed
+    /// (`bits_consumed / 8`).
     #[inline(always)]
-    pub fn refill_unchecked(&mut self) {
+    pub unsafe fn refill_unchecked(&mut self) {
         let bytes_consumed = self.bits_consumed as usize / 8;
+        debug_assert!(self.index > 0 && self.index >= bytes_consumed);
         // If the reader wasn't byte aligned, the byte that was partially read is now in the highest order bits in the `bit_container`
         self.index -= bytes_consumed;
         // Some bits of the `bits_container` might have been consumed already because we read the window byte aligned
         self.bits_consumed &= 7;
-        // This actually benchmarks faster than the unsafe variant:
-        // self.bit_container = unsafe { self.source.as_ptr().add(self.index).cast::<u64>().read_unaligned() };
-        self.bit_container = u64::from_le_bytes(
-            (&self.source[self.index..self.index + 8])
-                .try_into()
-                .unwrap(),
-        );
+        debug_assert!(self.index + 8 <= self.source.len());
+        // SAFETY: with index > 0 the reader is new or has the 8 bytes at index (see the invariant
+        // of the struct). New, all 8 bytes are consumed, so the index moves from the end of the
+        // source to 8 bytes before it, otherwise it doesn't move up. Either way the 8 bytes at
+        // the new index are within the source.
+        let bytes = unsafe {
+            self.source
+                .as_ptr()
+                .add(self.index)
+                .cast::<u64>()
+                .read_unaligned()
+        };
+        self.bit_container = u64::from_le(bytes);
     }
 
     /// We refill the container in full bytes, shifting the still unread portion to the left, and filling the lower bits with new data
@@ -70,8 +85,8 @@ impl<'s> BitReaderReversed<'s> {
     pub fn refill(&mut self) {
         let bytes_consumed = self.bits_consumed as usize / 8;
         if bytes_consumed != 0 && self.index >= bytes_consumed {
-            // We can safely move the window contained in `bit_container` down by `bytes_consumed`
-            self.refill_unchecked();
+            // SAFETY: index is at least bytes_consumed, which isn't 0
+            unsafe { self.refill_unchecked() };
         } else if bytes_consumed != 0 {
             // By value, so the reader's address doesn't escape and it can stay in registers
             *self = Self::refill_slow(*self, bytes_consumed);
