@@ -44,6 +44,7 @@ impl<'s> BitReaderReversed<'s> {
     }
 
     /// This assumes that the stream still has enough bytes left to just adjust the bit_container down by the bytes consumed in the container
+    #[inline(always)]
     pub fn refill_unchecked(&mut self) {
         let bytes_consumed = self.bits_consumed as usize / 8;
         // If the reader wasn't byte aligned, the byte that was partially read is now in the highest order bits in the `bit_container`

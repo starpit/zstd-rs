@@ -55,6 +55,7 @@ impl<'t> FSEDecoder<'t> {
     /// decoders. Refills once before doing that. The `REFILL_UNCHECKED` parameter chooses between
     /// a checked or unchecked refill.
     /// Making sure the prerequisites for an unchecked refill are met is the callers responsibility.
+    #[inline(always)]
     pub fn update_state_triple<const REFILL_UNCHECKED: bool>(
         first: &mut Self,
         second: &mut Self,
