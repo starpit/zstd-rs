@@ -413,16 +413,17 @@ impl SequenceCodes {
         }
     }
 
+    /// Writes the extra bits. The writer may hold at most 33 bits before (at most 7 left over
+    /// from the last flush and the state transitions), and holds at most 7 afterwards.
     #[inline(always)]
-    fn write_extra_bits(&self, writer: &mut BitWriter<&mut Vec<u8>>) {
-        // Literal and match lengths have at most 16 extra bits each, so both fit into one write
-        let ll_bits = self.ll.num_extra_bits as u32;
-        let length_bits = self.ll.extra_bits as u64 | (self.ml.extra_bits as u64) << ll_bits;
-        writer.write_bits(
-            length_bits,
-            (ll_bits + self.ml.num_extra_bits as u32) as usize,
-        );
-        writer.write_bits(self.of.extra_bits, self.of.num_extra_bits as usize);
+    fn write_extra_bits(&self, writer: &mut SliceBitWriter<'_>) {
+        // The states take at most 26 bits and a literal length at most 16
+        writer.add(self.ll.extra_bits as u64, self.ll.num_extra_bits as u32);
+        writer.flush();
+        // A match length takes at most 16, an offset at most 31
+        writer.add(self.ml.extra_bits as u64, self.ml.num_extra_bits as u32);
+        writer.add(self.of.extra_bits as u64, self.of.num_extra_bits as u32);
+        writer.flush();
     }
 }
 
@@ -433,37 +434,87 @@ fn encode_sequences(
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
-    // Encode backwards so the decoder reads the first sequence first.
-    // The last sequence is represented by the initial states.
-    let (last, rest) = sequences.split_last().unwrap();
-    let mut ll_state = ll_table.initial_state(last.ll.code);
-    let mut ml_state = ml_table.initial_state(last.ml.code);
-    let mut of_state = of_table.initial_state(last.of.code);
-    last.write_extra_bits(writer);
+    writer.with_aligned_output(|output| {
+        // A sequence takes at most 26 bits for the states and 63 extra bits, so 12 bytes are
+        // enough for each, plus the final states, the end mark and the 8 bytes a flush writes
+        let start = output.len();
+        output.resize(start + sequences.len() * 12 + 32, 0);
+        let mut writer = SliceBitWriter {
+            buffer: &mut output[start..],
+            pos: 0,
+            container: 0,
+            num_bits: 0,
+        };
 
-    for sequence in rest.iter().rev() {
-        // The state transitions take at most 8 + 9 + 9 bits, so they fit into one write
-        let (of_bits, of_num_bits) = of_table.transition(&mut of_state, sequence.of.code);
-        let (ml_bits, ml_num_bits) = ml_table.transition(&mut ml_state, sequence.ml.code);
-        let (ll_bits, ll_num_bits) = ll_table.transition(&mut ll_state, sequence.ll.code);
-        let state_bits = of_bits as u64
-            | (ml_bits as u64) << of_num_bits
-            | (ll_bits as u64) << (of_num_bits + ml_num_bits);
-        writer.write_bits(
-            state_bits,
-            (of_num_bits + ml_num_bits + ll_num_bits) as usize,
-        );
-        sequence.write_extra_bits(writer);
+        // Encode backwards so the decoder reads the first sequence first.
+        // The last sequence is represented by the initial states.
+        let (last, rest) = sequences.split_last().unwrap();
+        let mut ll_state = ll_table.initial_state(last.ll.code);
+        let mut ml_state = ml_table.initial_state(last.ml.code);
+        let mut of_state = of_table.initial_state(last.of.code);
+        last.write_extra_bits(&mut writer);
+
+        for sequence in rest.iter().rev() {
+            let (of_bits, of_num_bits) = of_table.transition(&mut of_state, sequence.of.code);
+            let (ml_bits, ml_num_bits) = ml_table.transition(&mut ml_state, sequence.ml.code);
+            let (ll_bits, ll_num_bits) = ll_table.transition(&mut ll_state, sequence.ll.code);
+            // At most 8 + 9 + 9 bits
+            writer.add(of_bits as u64, of_num_bits);
+            writer.add(ml_bits as u64, ml_num_bits);
+            writer.add(ll_bits as u64, ll_num_bits);
+            sequence.write_extra_bits(&mut writer);
+        }
+
+        // The final states and the end mark: at most 9 + 8 + 9 + 1 bits
+        let final_state = |table: &FSETable, state: u32| {
+            (
+                (state - table.table_size as u32) as u64,
+                table.acc_log() as u32,
+            )
+        };
+        let (bits, num_bits) = final_state(ml_table, ml_state);
+        writer.add(bits, num_bits);
+        let (bits, num_bits) = final_state(of_table, of_state);
+        writer.add(bits, num_bits);
+        let (bits, num_bits) = final_state(ll_table, ll_state);
+        writer.add(bits, num_bits);
+        writer.add(1, 1);
+        writer.flush();
+
+        let len = writer.pos + (writer.num_bits > 0) as usize;
+        output.truncate(start + len);
+    });
+}
+
+/// Writes bits into a buffer without checking for room, which has to be there:
+/// [`SliceBitWriter::flush`] always writes 8 bytes. At most 63 bits may be added between flushes.
+struct SliceBitWriter<'a> {
+    buffer: &'a mut [u8],
+    /// Bytes written completely
+    pos: usize,
+    container: u64,
+    num_bits: u32,
+}
+
+impl SliceBitWriter<'_> {
+    /// `bits` must not have bits set above `num_bits`
+    #[inline(always)]
+    fn add(&mut self, bits: u64, num_bits: u32) {
+        debug_assert!(self.num_bits + num_bits < 64);
+        debug_assert!(num_bits == 64 || bits >> num_bits == 0);
+        self.container |= bits << self.num_bits;
+        self.num_bits += num_bits;
     }
-    ml_table.flush_state(ml_state, writer);
-    of_table.flush_state(of_state, writer);
-    ll_table.flush_state(ll_state, writer);
 
-    let bits_to_fill = writer.misaligned();
-    if bits_to_fill == 0 {
-        writer.write_bits(1u32, 8);
-    } else {
-        writer.write_bits(1u32, bits_to_fill);
+    /// Writes all complete bytes, the remaining bits stay in the container
+    #[inline(always)]
+    fn flush(&mut self) {
+        self.buffer[self.pos..self.pos + 8].copy_from_slice(&self.container.to_le_bytes());
+        let bytes = self.num_bits / 8;
+        self.pos += bytes as usize;
+        // At most 7 bytes are complete since at most 63 bits are in the container
+        self.container >>= bytes * 8;
+        self.num_bits -= bytes * 8;
     }
 }
 

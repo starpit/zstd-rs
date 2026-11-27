@@ -111,6 +111,16 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         self.bit_idx += data.len() * 8;
     }
 
+    /// Gives direct access to the output, which requires the writer to be byte aligned.
+    /// Writing continues behind whatever `f` leaves in the output.
+    pub fn with_aligned_output<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        assert_eq!(self.misaligned(), 0);
+        self.flush();
+        let result = f(self.output.as_mut());
+        self.bit_idx = self.output.as_mut().len() * 8;
+        result
+    }
+
     /// Flush temporary internal buffers to the output buffer. Only works if this is currently byte aligned
     pub fn flush(&mut self) {
         assert!(self.bits_in_partial.is_multiple_of(8));
