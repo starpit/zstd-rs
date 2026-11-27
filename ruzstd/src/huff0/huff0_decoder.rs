@@ -140,16 +140,19 @@ impl HuffmanTable {
     /// Decode exactly `outs[i].len()` symbols from `brs[i]` into `outs[i]`, for all four streams.
     ///
     /// The four streams are independent, so decoding them in one loop lets the CPU overlap them.
-    /// After a refill at least 56 bits are available, enough for `56 / max_num_bits` symbols
-    /// per stream before the next refill check.
+    /// After a refill at least 56 bits are available, enough for 5 symbols of at most
+    /// [`MAX_MAX_NUM_BITS`] bits per stream before the next refill (like libzstd).
     pub(crate) fn decode_4_streams(
         &self,
         brs: &mut [BitReaderReversed<'_>; 4],
         outs: [&mut [u8]; 4],
     ) {
+        const SYMBOLS_PER_REFILL: usize = 56 / MAX_MAX_NUM_BITS as usize;
         let max_bits = self.max_num_bits;
-        debug_assert!(max_bits > 0);
-        let per_refill = 56 / max_bits as usize;
+        let table = self.decode.as_slice();
+        // The symbols are looked up by `max_bits` bits, which can't index past the table
+        assert!(max_bits > 0 && max_bits <= MAX_MAX_NUM_BITS);
+        assert_eq!(table.len(), 1 << max_bits);
         let [out0, out1, out2, out3] = outs;
         let [br0, br1, br2, br3] = brs;
         let common = out0.len().min(out1.len()).min(out2.len()).min(out3.len());
@@ -158,9 +161,8 @@ impl HuffmanTable {
         // is indexed by the top `max_bits` bits and its code is shifted out. Like the fast loop
         // of the reference implementation this keeps the chain from one symbol to the next short.
         let shift = 64 - max_bits as u32;
-        let table = self.decode.as_slice();
         let mut i = 0;
-        while i + per_refill <= common {
+        while i + SYMBOLS_PER_REFILL <= common {
             br0.ensure_bits(56);
             br1.ensure_bits(56);
             br2.ensure_bits(56);
@@ -174,13 +176,15 @@ impl HuffmanTable {
             let mut consumed = [0u8; 4];
             macro_rules! decode_symbol {
                 ($stream:expr, $out:expr, $j:expr) => {
-                    let entry = table[(bits[$stream] >> shift) as usize];
+                    // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
+                    // 1 << max_bits, the length of the table (asserted above)
+                    let entry = unsafe { *table.get_unchecked((bits[$stream] >> shift) as usize) };
                     bits[$stream] <<= entry.num_bits;
                     consumed[$stream] += entry.num_bits;
                     $out[$j] = entry.symbol;
                 };
             }
-            for j in i..i + per_refill {
+            for j in i..i + SYMBOLS_PER_REFILL {
                 decode_symbol!(0, out0, j);
                 decode_symbol!(1, out1, j);
                 decode_symbol!(2, out2, j);
@@ -190,7 +194,7 @@ impl HuffmanTable {
             br1.consume(consumed[1]);
             br2.consume(consumed[2]);
             br3.consume(consumed[3]);
-            i += per_refill;
+            i += SYMBOLS_PER_REFILL;
         }
 
         self.decode_stream(br0, &mut out0[i..]);
