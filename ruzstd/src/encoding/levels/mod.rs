@@ -1,4 +1,4 @@
-mod fastest;
 #[cfg(test)]
 mod fastest_tests;
-pub use fastest::compress_fastest;
+mod matched;
+pub use matched::compress_matched;

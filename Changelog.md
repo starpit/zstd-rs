@@ -5,6 +5,11 @@ This document records the changes made between versions, starting with version 0
 # After 0.9.1 (Current)
 
 * Build actual (length limited) Huffman codes for compressed literals instead of a fixed code shape
+* Use repeat offsets when encoding sequences
+* Normalize FSE probabilities proportionally to the symbol counts
+* Choose between the RLE, predefined, repeated and new FSE tables for each sequence stream by estimated size
+* Fix compressed blocks that are stored raw because that is smaller leaking their Huffman table into later blocks
+* Fix a panic when all literals of a block are the same byte
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

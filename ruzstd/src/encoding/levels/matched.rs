@@ -6,7 +6,10 @@ use crate::{
 };
 use alloc::vec::Vec;
 
-/// Compresses a single block at [`crate::encoding::CompressionLevel::Fastest`].
+/// Compresses a single block with the sequences the matcher finds in it.
+///
+/// This is shared by all levels that compress the data, they only differ in the matcher used
+/// (see [`crate::encoding::MatchGeneratorDriver`]).
 ///
 /// # Parameters
 /// - `state`: [`CompressState`] so the compressor can refer to data before
@@ -17,7 +20,7 @@ use alloc::vec::Vec;
 ///   larger input
 /// - `output`: As `uncompressed_data` is compressed, it's appended to `output`.
 #[inline]
-pub fn compress_fastest<M: Matcher>(
+pub fn compress_matched<M: Matcher>(
     state: &mut CompressState<M>,
     last_block: bool,
     uncompressed_data: Vec<u8>,
@@ -41,7 +44,7 @@ pub fn compress_fastest<M: Matcher>(
         // Compress as a standard compressed block
         let mut compressed = Vec::new();
         state.matcher.commit_space(uncompressed_data);
-        compress_block(state, &mut compressed);
+        let state_update = compress_block(state, &mut compressed);
         let compressed_size = compressed.len();
         // If compression does not shrink the block, store it raw instead.
         // Also preserve the format guard that compressed blocks must not
@@ -52,7 +55,8 @@ pub fn compress_fastest<M: Matcher>(
                 block_type: crate::blocks::block::BlockType::Raw,
                 block_size,
             };
-            // Write the header, then the block
+            // Write the header, then the block.
+            // The state update is dropped since the decoder never sees this block's entropy tables or offsets.
             header.serialize(output);
             output.extend_from_slice(state.matcher.get_last_space());
         } else {
@@ -64,6 +68,7 @@ pub fn compress_fastest<M: Matcher>(
             // Write the header, then the block
             header.serialize(output);
             output.extend(compressed);
+            state_update.apply(state);
         }
     }
 }

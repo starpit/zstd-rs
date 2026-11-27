@@ -70,7 +70,33 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
     pub(crate) fse_tables: FseTables,
+    /// The three most recently used offsets, as the decoder will track them
+    pub(crate) offset_hist: [u32; 3],
 }
+
+impl<M: Matcher> CompressState<M> {
+    fn new(matcher: M) -> Self {
+        Self {
+            matcher,
+            last_huff_table: None,
+            fse_tables: FseTables::new(),
+            offset_hist: INITIAL_OFFSET_HIST,
+        }
+    }
+
+    /// Forget everything the decoder of a new frame won't know about
+    fn reset(&mut self, level: CompressionLevel) {
+        self.matcher.reset(level);
+        self.last_huff_table = None;
+        self.fse_tables.ll_previous = None;
+        self.fse_tables.ml_previous = None;
+        self.fse_tables.of_previous = None;
+        self.offset_hist = INITIAL_OFFSET_HIST;
+    }
+}
+
+/// The offset history every frame starts with (RFC 8878 section 3.1.2.5)
+const INITIAL_OFFSET_HIST: [u32; 3] = [1, 4, 8];
 
 impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
     /// Create a new `FrameCompressor`
@@ -79,11 +105,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             uncompressed_data: None,
             compressed_data: None,
             compression_level,
-            state: CompressState {
-                matcher: MatchGeneratorDriver::new(1024 * 128, 1),
-                last_huff_table: None,
-                fse_tables: FseTables::new(),
-            },
+            state: CompressState::new(MatchGeneratorDriver::new(1024 * 128, 1)),
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
         }
@@ -96,11 +118,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         Self {
             uncompressed_data: None,
             compressed_data: None,
-            state: CompressState {
-                matcher,
-                last_huff_table: None,
-                fse_tables: FseTables::new(),
-            },
+            state: CompressState::new(matcher),
             compression_level,
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
@@ -130,8 +148,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// [Read::take] function
     pub fn compress(&mut self) {
         // Clearing buffers to allow re-using of the compressor
-        self.state.matcher.reset(self.compression_level);
-        self.state.last_huff_table = None;
+        self.state.reset(self.compression_level);
         #[cfg(feature = "hash")]
         {
             self.hasher = XxHash64::with_seed(0);
@@ -197,7 +214,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     output.extend_from_slice(&uncompressed_data);
                 }
                 CompressionLevel::Fastest => {
-                    compress_fastest(&mut self.state, last_block, uncompressed_data, output)
+                    compress_matched(&mut self.state, last_block, uncompressed_data, output)
                 }
                 _ => {
                     unimplemented!();
@@ -472,14 +489,14 @@ mod tests {
             )
         }
 
-        fn encode_ruzstd_compressed(data: &mut dyn std::io::Read) -> Vec<u8> {
+        fn encode_ruzstd_compressed(
+            data: &mut dyn std::io::Read,
+            level: crate::encoding::CompressionLevel,
+        ) -> Vec<u8> {
             let mut input = Vec::new();
             data.read_to_end(&mut input).unwrap();
 
-            crate::encoding::compress_to_vec(
-                input.as_slice(),
-                crate::encoding::CompressionLevel::Fastest,
-            )
+            crate::encoding::compress_to_vec(input.as_slice(), level)
         }
 
         fn decode_zstd(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
@@ -515,13 +532,16 @@ mod tests {
                         "Decoded data did not match the original input during compression"
                     );
                     // Compressed encoding
-                    let mut input = data;
-                    let compressed = encode_ruzstd_compressed(&mut input);
-                    let decoded = decode_zstd(&compressed).unwrap();
-                    assert_eq!(
-                        decoded, data,
-                        "Decoded data did not match the original input during compression"
-                    );
+                    for level in [crate::encoding::CompressionLevel::Fastest] {
+                        let mut input = data;
+                        let compressed = encode_ruzstd_compressed(&mut input, level);
+                        let decoded = decode_zstd(&compressed).unwrap();
+                        assert_eq!(
+                            decoded, data,
+                            "Decoded data did not match the original input during compression with {:?}",
+                            level
+                        );
+                    }
                 }
             }
         }

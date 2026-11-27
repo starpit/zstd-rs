@@ -144,6 +144,38 @@ impl FSETable {
         self.table_size.ilog2() as u8
     }
 
+    /// The normalized probability of `symbol` in this table. `-1` stands for "less than one",
+    /// `0` means the table cannot encode `symbol` at all.
+    pub(crate) fn symbol_probability(&self, symbol: u8) -> i32 {
+        self.states[symbol as usize].probability
+    }
+
+    /// The table that corresponds to the RLE compression mode of the sequence section:
+    /// every value is `symbol`, so neither the initial state nor any state transition
+    /// takes up bits in the bitstream.
+    ///
+    /// This table has no description that could be written with [`FSETable::write_table`];
+    /// in RLE mode only the symbol itself is written.
+    pub(crate) fn rle(symbol: u8) -> Self {
+        let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
+            states: Vec::new(),
+            probability: 0,
+        });
+        states[symbol as usize] = SymbolStates {
+            states: alloc::vec![State {
+                num_bits: 0,
+                baseline: 0,
+                last_index: 0,
+                index: 0,
+            }],
+            probability: 1,
+        };
+        FSETable {
+            states,
+            table_size: 1,
+        }
+    }
+
     pub(crate) fn write_table<V: AsMut<Vec<u8>>>(&self, writer: &mut BitWriter<V>) {
         writer.write_bits(self.acc_log() - 5, 4);
         let mut probability_counter = 0usize;
@@ -229,71 +261,56 @@ pub fn build_table_from_data(
     avoid_0_numbit: bool,
 ) -> FSETable {
     let mut counts = [0; 256];
-    let mut max_symbol = 0;
     for x in data {
         counts[x as usize] += 1;
     }
-    for (idx, count) in counts.iter().copied().enumerate() {
-        if count > 0 {
-            max_symbol = idx;
-        }
-    }
+    build_table_from_symbol_counts(&counts, max_log, avoid_0_numbit)
+}
+
+/// Like [`build_table_from_data`], but takes how often each symbol occurs instead of the symbols themselves.
+/// `counts` is indexed by symbol and may have trailing zeros.
+pub(crate) fn build_table_from_symbol_counts(
+    counts: &[usize],
+    max_log: u8,
+    avoid_0_numbit: bool,
+) -> FSETable {
+    let max_symbol = counts.iter().rposition(|&count| count > 0).unwrap_or(0);
     build_table_from_counts(&counts[..=max_symbol], max_log, avoid_0_numbit)
 }
 
 fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
-    let mut probs = [0; 256];
-    let probs = &mut probs[..counts.len()];
-    let mut min_count = 0;
-    for (idx, count) in counts.iter().copied().enumerate() {
-        probs[idx] = count as i32;
-        if count > 0 && (count < min_count || min_count == 0) {
-            min_count = count;
+    let total: usize = counts.iter().sum();
+    assert!(total > 0);
+    let acc_log = optimal_acc_log(total, counts.len() - 1, max_log);
+    let table_size = 1i64 << acc_log;
+
+    // Give each symbol its share of the table, rounded to the nearest state but at least one state
+    let mut probs = [0i32; 256];
+    // With only one symbol present a second one is needed to avoid states with 0 bits
+    let probs = &mut probs[..counts.len().max(if avoid_0_numbit { 2 } else { 1 })];
+    for (prob, &count) in probs.iter_mut().zip(counts) {
+        if count > 0 {
+            let share = (count as i64 * table_size + total as i64 / 2) / total as i64;
+            *prob = share.max(1) as i32;
         }
     }
 
-    // shift all probabilities down so that the lowest are 1
-    min_count -= 1;
-    let mut max_prob = 0i32;
-    for prob in probs.iter_mut() {
-        if *prob > 0 {
-            *prob -= min_count as i32;
-        }
-        max_prob = max_prob.max(*prob);
-    }
-
-    if max_prob > 0 && max_prob as usize > probs.len() {
-        let divisor = max_prob / (probs.len() as i32);
-        for prob in probs.iter_mut() {
-            if *prob > 0 {
-                *prob = (*prob / divisor).max(1)
-            }
-        }
-    }
-
-    // normalize probabilities to a 2^x
-    let sum = probs.iter().sum::<i32>();
-    assert!(sum > 0);
-    let sum = sum as usize;
-    let acc_log = (sum.ilog2() as u8 + 1).max(5);
-    let acc_log = u8::min(acc_log, max_log);
-
-    if sum < 1 << acc_log {
-        // just raise the maximum probability as much as possible
-        // TODO is this optimal?
-        let diff = (1 << acc_log) - sum;
+    // Rounding leaves a few states too many or too few, the most probable symbols are
+    // affected the least (relative to their probability) by fixing that
+    let mut diff = table_size - probs.iter().map(|&p| p as i64).sum::<i64>();
+    while diff != 0 {
         let max = probs.iter_mut().max().unwrap();
-        *max += diff as i32;
-    } else {
-        // decrease the smallest ones to 1 first
-        let mut diff = sum - (1 << acc_log);
-        while diff > 0 {
-            let min = probs.iter_mut().filter(|prob| **prob > 1).min().unwrap();
-            let decrease = usize::min(*min as usize - 1, diff);
-            diff -= decrease;
-            *min -= decrease as i32;
+        if diff > 0 {
+            *max += diff as i32;
+            diff = 0;
+        } else {
+            // max is at least 2 here: if all used symbols had probability 1 the sum could not be too big
+            let decrease = i64::min(-diff, *max as i64 / 2);
+            *max -= decrease as i32;
+            diff += decrease;
         }
     }
+
     let max = probs.iter_mut().max().unwrap();
     if avoid_0_numbit && *max > 1 << (acc_log - 1) {
         let redistribute = *max - (1 << (acc_log - 1));
@@ -308,6 +325,19 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
     }
 
     build_table_from_probabilities(probs, acc_log)
+}
+
+/// Chooses the accuracy log for a table encoding `total` symbols up to `max_symbol`,
+/// like `FSE_optimalTableLog` of the reference implementation:
+/// Small inputs get smaller tables since their description would cost more than the precision gains.
+fn optimal_acc_log(total: usize, max_symbol: usize, max_log: u8) -> u8 {
+    const MIN_ACC_LOG: u8 = 5;
+    // For small inputs there is no need for more precision than this
+    let max_bits_src = total.saturating_sub(1).max(1).ilog2().saturating_sub(2) as u8;
+    // Enough states for all symbols present
+    let min_bits = u8::min(total.ilog2() as u8 + 1, max_symbol.max(1).ilog2() as u8 + 2);
+    let acc_log = max_log.min(max_bits_src).max(min_bits);
+    acc_log.clamp(MIN_ACC_LOG, max_log)
 }
 
 pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {

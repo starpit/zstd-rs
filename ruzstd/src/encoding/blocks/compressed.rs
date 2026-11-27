@@ -2,43 +2,92 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitWriter,
+    blocks::sequence_section::{MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, MAX_OFFSET_CODE},
+    decoding::sequence_execution::do_offset_history,
     encoding::frame_compressor::CompressState,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_data, FSETable, State},
+    fse::fse_encoder::{build_table_from_symbol_counts, FSETable, State},
     huff0::huff0_encoder,
 };
 
+/// Changes a compressed block makes to the state the decoder carries from block to block.
+///
+/// They must only be applied to the [`CompressState`] if the block is actually emitted as a
+/// compressed block. If it ends up being stored raw instead, the decoder never sees them, and
+/// later blocks that relied on them (treeless literals, repeat offsets, repeated FSE tables)
+/// would not decode.
+#[must_use]
+pub(crate) struct BlockStateUpdate {
+    huff_table: Option<huff0_encoder::HuffmanTable>,
+    ll_table: Option<FSETable>,
+    ml_table: Option<FSETable>,
+    of_table: Option<FSETable>,
+    offset_hist: [u32; 3],
+}
+
+impl BlockStateUpdate {
+    pub(crate) fn apply<M: Matcher>(self, state: &mut CompressState<M>) {
+        if let Some(table) = self.huff_table {
+            state.last_huff_table = Some(table);
+        }
+        if let Some(table) = self.ll_table {
+            state.fse_tables.ll_previous = Some(table);
+        }
+        if let Some(table) = self.ml_table {
+            state.fse_tables.ml_previous = Some(table);
+        }
+        if let Some(table) = self.of_table {
+            state.fse_tables.of_previous = Some(table);
+        }
+        state.offset_hist = self.offset_hist;
+    }
+}
+
 /// A block of [`crate::common::BlockType::Compressed`]
-pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
+///
+/// Matches the data in the last space committed to the matcher, and writes the block body
+/// (without the block header) to `output`.
+pub fn compress_block<M: Matcher>(
+    state: &mut CompressState<M>,
+    output: &mut Vec<u8>,
+) -> BlockStateUpdate {
     let mut literals_vec = Vec::new();
     let mut sequences = Vec::new();
-    state.matcher.start_matching(|seq| {
-        match seq {
-            Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
-            Sequence::Triple {
-                literals,
-                offset,
-                match_len,
-            } => {
-                literals_vec.extend_from_slice(literals);
-                sequences.push(crate::blocks::sequence_section::Sequence {
-                    ll: literals.len() as u32,
-                    ml: match_len as u32,
-                    of: (offset + 3) as u32, // TODO make use of the offset history
-                });
-            }
+    let mut offset_hist = state.offset_hist;
+    state.matcher.start_matching(|seq| match seq {
+        Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
+        Sequence::Triple {
+            literals,
+            offset,
+            match_len,
+        } => {
+            literals_vec.extend_from_slice(literals);
+            let ll = literals.len() as u32;
+            sequences.push(crate::blocks::sequence_section::Sequence {
+                ll,
+                ml: match_len as u32,
+                of: encode_offset_value(offset as u32, ll, &mut offset_hist),
+            });
         }
     });
+
+    let mut update = BlockStateUpdate {
+        huff_table: None,
+        ll_table: None,
+        ml_table: None,
+        of_table: None,
+        offset_hist,
+    };
 
     // literals section
 
     let mut writer = BitWriter::from(output);
-    if literals_vec.len() > 1024 {
-        if let Some(table) =
-            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer)
-        {
-            state.last_huff_table.replace(table);
-        }
+    if literals_vec.len() > 1 && literals_vec.iter().all(|&x| x == literals_vec[0]) {
+        // Huffman coding needs at least two different symbols
+        rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
+    } else if literals_vec.len() > 1024 {
+        update.huff_table =
+            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer);
     } else {
         raw_literals(&literals_vec, &mut writer);
     }
@@ -50,25 +99,33 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
-        // Choose the tables
-        // TODO store previously used tables
+        let mut ll_counts = [0usize; MAX_LITERAL_LENGTH_CODE as usize + 1];
+        let mut ml_counts = [0usize; MAX_MATCH_LENGTH_CODE as usize + 1];
+        let mut of_counts = [0usize; MAX_OFFSET_CODE as usize + 1];
+        for seq in &sequences {
+            ll_counts[encode_literal_length(seq.ll).0 as usize] += 1;
+            ml_counts[encode_match_len(seq.ml).0 as usize] += 1;
+            of_counts[encode_offset(seq.of).0 as usize] += 1;
+        }
+
+        let tables = &state.fse_tables;
         let ll_mode = choose_table(
-            state.fse_tables.ll_previous.as_ref(),
-            &state.fse_tables.ll_default,
-            sequences.iter().map(|seq| encode_literal_length(seq.ll).0),
-            9,
+            tables.ll_previous.as_ref(),
+            &tables.ll_default,
+            &ll_counts,
+            LL_MAX_LOG,
         );
         let ml_mode = choose_table(
-            state.fse_tables.ml_previous.as_ref(),
-            &state.fse_tables.ml_default,
-            sequences.iter().map(|seq| encode_match_len(seq.ml).0),
-            9,
+            tables.ml_previous.as_ref(),
+            &tables.ml_default,
+            &ml_counts,
+            ML_MAX_LOG,
         );
         let of_mode = choose_table(
-            state.fse_tables.of_previous.as_ref(),
-            &state.fse_tables.of_default,
-            sequences.iter().map(|seq| encode_offset(seq.of).0),
-            8,
+            tables.of_previous.as_ref(),
+            &tables.of_default,
+            &of_counts,
+            OF_MAX_LOG,
         );
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
@@ -85,17 +142,41 @@ pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec
             of_mode.as_ref(),
         );
 
-        if let FseTableMode::Encoded(table) = ll_mode {
-            state.fse_tables.ll_previous = Some(table)
-        }
-        if let FseTableMode::Encoded(table) = ml_mode {
-            state.fse_tables.ml_previous = Some(table)
-        }
-        if let FseTableMode::Encoded(table) = of_mode {
-            state.fse_tables.of_previous = Some(table)
-        }
+        update.ll_table = ll_mode.into_table_for_repeat();
+        update.ml_table = ml_mode.into_table_for_repeat();
+        update.of_table = of_mode.into_table_for_repeat();
     }
     writer.flush();
+    update
+}
+
+/// Max accuracy logs the format allows for the FSE tables of the sequence section
+const LL_MAX_LOG: u8 = 9;
+const ML_MAX_LOG: u8 = 9;
+const OF_MAX_LOG: u8 = 8;
+
+/// Find the offset value (one of the three repeat codes or `offset + 3`) that the decoder
+/// resolves to `offset`, and update `offset_hist` exactly like the decoder will.
+fn encode_offset_value(offset: u32, lit_len: u32, offset_hist: &mut [u32; 3]) -> u32 {
+    // With zero literals the repeat codes are shifted by one, see RFC 8878 section 3.1.1.5
+    let repeat_code = if lit_len > 0 {
+        offset_hist
+            .iter()
+            .position(|&recent| recent == offset)
+            .map(|idx| idx as u32 + 1)
+    } else if offset == offset_hist[1] {
+        Some(1)
+    } else if offset == offset_hist[2] {
+        Some(2)
+    } else if offset == offset_hist[0].saturating_sub(1) {
+        Some(3)
+    } else {
+        None
+    };
+    let offset_value = repeat_code.unwrap_or(offset + 3);
+    let resolved = do_offset_history(offset_value, lit_len, offset_hist);
+    debug_assert_eq!(resolved, offset);
+    offset_value
 }
 
 #[derive(Clone)]
@@ -104,6 +185,7 @@ enum FseTableMode<'a> {
     Predefined(&'a FSETable),
     Encoded(FSETable),
     RepeateLast(&'a FSETable),
+    Rle(u8, FSETable),
 }
 
 impl FseTableMode<'_> {
@@ -112,26 +194,106 @@ impl FseTableMode<'_> {
             Self::Predefined(t) => t,
             Self::RepeateLast(t) => t,
             Self::Encoded(t) => t,
+            Self::Rle(_, t) => t,
+        }
+    }
+
+    /// The table a later block refers to when it uses the repeat mode,
+    /// or `None` if that stays the same as before this block.
+    fn into_table_for_repeat(self) -> Option<FSETable> {
+        match self {
+            Self::Predefined(t) => Some(t.clone()),
+            Self::Encoded(t) | Self::Rle(_, t) => Some(t),
+            Self::RepeateLast(_) => None,
         }
     }
 }
 
+/// Picks the cheapest way to encode the symbols in `counts` (indexed by symbol):
+/// RLE, the predefined table, the table of the previous block, or a new table built
+/// for this block (which costs the bits for its description on top).
 fn choose_table<'a>(
     previous: Option<&'a FSETable>,
     default_table: &'a FSETable,
-    data: impl Iterator<Item = u8>,
+    counts: &[usize],
     max_log: u8,
 ) -> FseTableMode<'a> {
-    // TODO check if the new table is better than the predefined and previous table
-    let use_new_table = true;
-    let use_previous_table = false;
-    if use_previous_table {
-        FseTableMode::RepeateLast(previous.unwrap())
-    } else if use_new_table {
-        FseTableMode::Encoded(build_table_from_data(data, max_log, true))
+    let mut used_symbols = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .map(|(symbol, _)| symbol as u8);
+    let first_symbol = used_symbols.next().expect("at least one sequence");
+    let single_symbol = used_symbols.next().is_none();
+
+    let mut best = None;
+    let mut consider = |mode: FseTableMode<'a>, cost: Option<usize>| {
+        if let Some(cost) = cost {
+            if best.as_ref().is_none_or(|(_, best_cost)| cost < *best_cost) {
+                best = Some((mode, cost));
+            }
+        }
+    };
+
+    if single_symbol {
+        // The RLE byte is the only cost, encoding the symbols takes no bits at all
+        consider(
+            FseTableMode::Rle(first_symbol, FSETable::rle(first_symbol)),
+            Some(8 * COST_SCALE),
+        );
     } else {
-        FseTableMode::Predefined(default_table)
+        let table = build_table_from_symbol_counts(counts, max_log, true);
+        let mut description = BitWriter::new();
+        table.write_table(&mut description);
+        let cost = estimate_cost(&table, counts).map(|c| c + description.index() * COST_SCALE);
+        consider(FseTableMode::Encoded(table), cost);
     }
+    consider(
+        FseTableMode::Predefined(default_table),
+        estimate_cost(default_table, counts),
+    );
+    if let Some(previous) = previous {
+        consider(
+            FseTableMode::RepeateLast(previous),
+            estimate_cost(previous, counts),
+        );
+    }
+
+    best.expect("a new table or RLE can always encode the data")
+        .0
+}
+
+/// Costs are estimated in fractions of a bit, this is how many make up a bit
+const COST_SCALE: usize = 256;
+
+/// Estimates how many bits (times [`COST_SCALE`]) `table` needs to encode the symbols in `counts`
+/// (indexed by symbol), including the initial state. The extra bits of the codes are not included
+/// since they do not depend on the table.
+///
+/// Returns `None` if `table` cannot encode one of the symbols.
+fn estimate_cost(table: &FSETable, counts: &[usize]) -> Option<usize> {
+    let acc_log = table.acc_log() as usize;
+    let mut cost = acc_log * COST_SCALE;
+    for (symbol, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let probability = match table.symbol_probability(symbol as u8) {
+            0 => return None,
+            -1 => 1,
+            probability => probability as u32,
+        };
+        // A symbol with probability p out of 2^acc_log takes about acc_log - log2(p) bits
+        cost += count * (acc_log * COST_SCALE - log2_scaled(probability));
+    }
+    Some(cost)
+}
+
+/// Approximates `log2(x) * COST_SCALE` for `1 <= x < 2^23`, interpolating linearly between powers of two
+fn log2_scaled(x: u32) -> usize {
+    let int_part = x.ilog2();
+    let frac_part = ((x << 8) >> int_part) - 256;
+    int_part as usize * COST_SCALE + frac_part as usize * COST_SCALE / 256
 }
 
 fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
@@ -139,6 +301,7 @@ fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
         FseTableMode::Predefined(_) => {}
         FseTableMode::RepeateLast(_) => {}
         FseTableMode::Encoded(table) => table.write_table(writer),
+        FseTableMode::Rle(symbol, _) => writer.write_bits(*symbol, 8),
     }
 }
 
@@ -150,6 +313,7 @@ fn encode_fse_table_modes(
     fn mode_to_bits(mode: &FseTableMode<'_>) -> u8 {
         match mode {
             FseTableMode::Predefined(_) => 0,
+            FseTableMode::Rle(_, _) => 1,
             FseTableMode::Encoded(_) => 2,
             FseTableMode::RepeateLast(_) => 3,
         }
@@ -304,6 +468,13 @@ fn encode_offset(len: u32) -> (u8, u32, usize) {
     (log as u8, lower, log as usize)
 }
 
+fn rle_literals(literal: u8, num_literals: usize, writer: &mut BitWriter<&mut Vec<u8>>) {
+    writer.write_bits(1u8, 2);
+    writer.write_bits(0b11u8, 2);
+    writer.write_bits(num_literals as u32, 20);
+    writer.write_bits(literal, 8);
+}
+
 fn raw_literals(literals: &[u8], writer: &mut BitWriter<&mut Vec<u8>>) {
     writer.write_bits(0u8, 2);
     writer.write_bits(0b11u8, 2);
@@ -373,5 +544,74 @@ fn compress_literals(
         Some(new_encoder_table)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_values_resolve_to_the_original_offsets() {
+        // Few distinct offsets so all repeat codes, with and without literals, get used
+        let mut encoder_hist = [1, 4, 8];
+        let mut decoder_hist = [1, 4, 8];
+        let mut used = [[false; 4]; 2];
+        let mut state = 0x1234_5678u32;
+        for _ in 0..1000 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let offset = 1 + state % 6;
+            let lit_len = (state >> 8) % 2;
+            let value = encode_offset_value(offset, lit_len, &mut encoder_hist);
+            used[lit_len as usize][value.min(4) as usize - 1] = true;
+            assert_eq!(do_offset_history(value, lit_len, &mut decoder_hist), offset);
+            assert_eq!(encoder_hist, decoder_hist);
+        }
+        assert_eq!(used, [[true; 4]; 2], "not all offset values were used");
+    }
+
+    #[test]
+    fn single_symbol_streams_use_rle() {
+        let default = crate::fse::fse_encoder::default_ll_table();
+        let mut counts = [0usize; 36];
+        counts[0] = 1000;
+        assert!(matches!(
+            choose_table(None, &default, &counts, LL_MAX_LOG),
+            FseTableMode::Rle(0, _)
+        ));
+    }
+
+    #[test]
+    fn few_sequences_use_the_predefined_table() {
+        let default = crate::fse::fse_encoder::default_ll_table();
+        let mut counts = [0usize; 36];
+        counts[3] = 1;
+        counts[7] = 2;
+        assert!(matches!(
+            choose_table(None, &default, &counts, LL_MAX_LOG),
+            FseTableMode::Predefined(_)
+        ));
+    }
+
+    #[test]
+    fn previous_table_is_repeated_if_it_fits() {
+        let default = crate::fse::fse_encoder::default_ll_table();
+        let mut counts = [0usize; 36];
+        counts[0] = 500;
+        counts[1] = 300;
+        counts[20] = 200;
+        let previous = build_table_from_symbol_counts(&counts, LL_MAX_LOG, true);
+        assert!(matches!(
+            choose_table(Some(&previous), &default, &counts, LL_MAX_LOG),
+            FseTableMode::RepeateLast(_)
+        ));
+        // A symbol the previous table can't encode rules it out
+        counts[30] = 1;
+        assert!(!matches!(
+            choose_table(Some(&previous), &default, &counts, LL_MAX_LOG),
+            FseTableMode::RepeateLast(_)
+        ));
     }
 }
