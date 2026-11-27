@@ -573,6 +573,110 @@ fn test_decode_all() {
     assert_eq!(output, original);
 }
 
+#[test]
+fn test_decode_all_to_vec_matches_decode_all() {
+    // decode_all_to_vec decodes in place, decode_all through the ring buffer. With a slice as
+    // long as the spare capacity they must agree on everything: output, errors and checksums.
+    use crate::decoding::FrameDecoder;
+
+    let skip_frame = |input: &mut Vec<u8>, length: usize| {
+        input.extend_from_slice(&0x184D2A50u32.to_le_bytes());
+        input.extend_from_slice(&(length as u32).to_le_bytes());
+        input.resize(input.len() + length, 0);
+    };
+    let mut inputs = Vec::new();
+    let mut multi = Vec::new();
+    skip_frame(&mut multi, 300);
+    multi.extend_from_slice(include_bytes!("../../decodecorpus_files/z000089.zst"));
+    skip_frame(&mut multi, 400);
+    multi.extend_from_slice(include_bytes!("../../decodecorpus_files/z000090.zst"));
+    inputs.push(multi);
+    for name in ["z000000", "z000033", "z000061", "z000087"] {
+        if let Ok(file) = std::fs::read(std::format!("./decodecorpus_files/{name}.zst")) {
+            inputs.push(file);
+        }
+    }
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(30_000);
+    for level in [
+        crate::encoding::CompressionLevel::Fastest,
+        crate::encoding::CompressionLevel::Default,
+    ] {
+        inputs.push(crate::encoding::compress_to_vec(text.as_bytes(), level));
+    }
+
+    // Corrupted versions
+    let mut rng = 0x1234_5678u32;
+    let mut random = move |below: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng as usize % below.max(1)
+    };
+    for idx in 0..inputs.len() {
+        for _ in 0..10 {
+            let mut corrupted = inputs[idx].clone();
+            match random(3) {
+                0 => corrupted.truncate(random(corrupted.len())),
+                1 => {
+                    let pos = random(corrupted.len());
+                    corrupted[pos] ^= 1 << random(8);
+                }
+                _ => {
+                    let pos = random(corrupted.len());
+                    corrupted[pos] = random(256) as u8;
+                }
+            }
+            inputs.push(corrupted);
+        }
+    }
+
+    let mut in_place_decoder = FrameDecoder::new();
+    let mut ring_decoder = FrameDecoder::new();
+    for input in &inputs {
+        let mut probe = vec![0; 8 << 20];
+        let full_len = FrameDecoder::new()
+            .decode_all(input, &mut probe)
+            .unwrap_or(0);
+        for capacity in [
+            0,
+            1,
+            full_len / 2,
+            full_len.saturating_sub(1),
+            full_len,
+            full_len + 1,
+            8 << 20,
+        ] {
+            for prefix in [&b""[..], &b"existing"[..]] {
+                let mut output = Vec::with_capacity(prefix.len() + capacity);
+                output.extend_from_slice(prefix);
+                let room = output.capacity() - prefix.len();
+                let in_place = in_place_decoder.decode_all_to_vec(input, &mut output);
+
+                let mut target = vec![0; room];
+                let ring = ring_decoder.decode_all(input, &mut target);
+                let mut expected = prefix.to_vec();
+                if let Ok(written) = ring {
+                    expected.extend_from_slice(&target[..written]);
+                }
+
+                assert_eq!(
+                    std::format!("{:?}", in_place.as_ref().map(|_| ())),
+                    std::format!("{:?}", ring.as_ref().map(|_| ())),
+                    "capacity {capacity}"
+                );
+                assert!(output == expected, "capacity {}", capacity);
+                #[cfg(feature = "hash")]
+                if in_place.is_ok() {
+                    assert_eq!(
+                        in_place_decoder.get_calculated_checksum(),
+                        ring_decoder.get_calculated_checksum()
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Plaintext that `test_fixtures/window_128mib.zst` and
 /// `test_fixtures/window_256mib.zst` decode to. The 128mib window fixture was
 /// produced with `zstd --long=27` (a 128 MiB window descriptor) from this exact

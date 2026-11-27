@@ -603,33 +603,64 @@ impl FrameDecoder {
 
     /// Like [`FrameDecoder::decode_all`], but appends to `output` within its capacity.
     /// Unlike passing the spare capacity as a slice, the spare capacity doesn't need to be zeroed first.
+    ///
+    /// The output is decoded in place: the decode buffer works directly in `output` instead of a
+    /// ring buffer, so nothing needs to be copied out of it. Draining only marks data as part of
+    /// the output, in exactly the amounts the ring buffer would be drained, so the result
+    /// (including errors and the checksum) is the same.
     fn decode_all_into_capacity(
         &mut self,
         mut input: &[u8],
         output: &mut Vec<u8>,
     ) -> Result<(), FrameDecoderError> {
         let cap = output.capacity();
+        // Moved into the decode buffer once the first frame has been initialized
+        let mut waiting_output = Some(core::mem::take(output));
+        let result = self.decode_all_in_place(&mut input, cap, &mut waiting_output);
+        *output = match waiting_output {
+            Some(output) => output,
+            None => self
+                .state
+                .as_mut()
+                .unwrap()
+                .decoder_scratch
+                .buffer
+                .finish_in_place(),
+        };
+        result
+    }
+
+    fn decode_all_in_place(
+        &mut self,
+        input: &mut &[u8],
+        cap: usize,
+        waiting_output: &mut Option<Vec<u8>>,
+    ) -> Result<(), FrameDecoderError> {
         while !input.is_empty() {
-            match self.init(&mut input) {
+            match self.init(&mut *input) {
                 Ok(_) => {}
                 Err(FrameDecoderError::ReadFrameHeaderError(
                     crate::decoding::errors::ReadFrameHeaderError::SkipFrame { length, .. },
                 )) => {
-                    input = input
+                    *input = input
                         .get(length as usize..)
                         .ok_or(FrameDecoderError::FailedToSkipFrame)?;
                     continue;
                 }
                 Err(e) => return Err(e),
             };
+            if let Some(output) = waiting_output.take() {
+                let buffer = &mut self.state.as_mut().unwrap().decoder_scratch.buffer;
+                buffer.start_in_place(output);
+            }
             loop {
-                self.decode_blocks(&mut input, BlockDecodingStrategy::UptoBytes(1024 * 1024))?;
+                self.decode_blocks(&mut *input, BlockDecodingStrategy::UptoBytes(1024 * 1024))?;
                 let state = self.state.as_mut().unwrap();
                 let finished = state.frame_finished;
-                state
-                    .decoder_scratch
-                    .buffer
-                    .drain_into_vec(output, cap - output.len(), finished);
+                let buffer = &mut state.decoder_scratch.buffer;
+                // As much as appending to a Vec of this capacity would drain
+                let room = cap.saturating_sub(buffer.drained_in_place());
+                buffer.drain_in_place(room, finished);
                 if self.can_collect() != 0 {
                     return Err(FrameDecoderError::TargetTooSmall);
                 }
