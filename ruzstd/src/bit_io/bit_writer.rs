@@ -128,42 +128,33 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         self.write_bits_64(bits.into(), num_bits);
     }
 
-    /// This is the special case where we need to flush the partial buffer to the output.
-    /// Marked as cold and in a separate function so the optimizer has more information.
-    #[cold]
-    fn write_bits_64_cold(&mut self, bits: u64, num_bits: usize) {
-        assert!(self.bits_in_partial + num_bits >= 64);
-        // Fill the partial buffer so it contains 64 bits
+    /// The partial buffer can't hold `num_bits` more bits: fill it up, move it to the output and keep
+    /// the rest of `bits` in the partial buffer.
+    ///
+    /// This happens about every 64 bits written, so it is not cold.
+    #[inline]
+    fn write_bits_64_spill(&mut self, bits: u64, num_bits: usize) {
+        debug_assert!(self.bits_in_partial + num_bits >= 64);
+        // At least one bit is free, unless nothing is in the partial buffer and 64 bits are written
         let bits_free_in_partial = 64 - self.bits_in_partial;
-        let part = bits << (64 - bits_free_in_partial);
-        let merged = self.partial | part;
-        // Put the 8 bytes into the output buffer
+        let merged = if bits_free_in_partial == 64 {
+            bits
+        } else {
+            self.partial | (bits << self.bits_in_partial)
+        };
         self.output
             .as_mut()
             .extend_from_slice(&merged.to_le_bytes());
         self.bit_idx += 64;
-        self.partial = 0;
-        self.bits_in_partial = 0;
 
-        let mut num_bits = num_bits - bits_free_in_partial;
-        let mut bits = bits >> bits_free_in_partial;
-
-        // While we are at it push full bytes into the output buffer instead of polluting the partial buffer
-        while num_bits / 8 > 0 {
-            let byte = bits as u8;
-            self.output.as_mut().push(byte);
-            num_bits -= 8;
-            self.bit_idx += 8;
-            bits >>= 8;
-        }
-
-        // The last few bits belong into the partial buffer
-        assert!(num_bits < 8);
-        if num_bits > 0 {
-            let mask = (1 << num_bits) - 1;
-            self.partial = bits & mask;
-            self.bits_in_partial = num_bits;
-        }
+        let remaining = num_bits - bits_free_in_partial;
+        // If bits remain, bits_free_in_partial < num_bits <= 64 so the shift is fine
+        self.partial = if remaining == 0 {
+            0
+        } else {
+            bits >> bits_free_in_partial
+        };
+        self.bits_in_partial = remaining;
     }
 
     /// Monomorphized version of `change_bits`
@@ -184,7 +175,7 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             self.bits_in_partial += num_bits;
         } else {
             // If the partial buffer can't hold the num_bits we need to make space
-            self.write_bits_64_cold(bits, num_bits);
+            self.write_bits_64_spill(bits, num_bits);
         }
     }
 
