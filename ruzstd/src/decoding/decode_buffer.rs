@@ -336,15 +336,14 @@ impl DecodeBuffer {
     /// where it is and only marks it as drained (and hashes it), so [`DecodeBuffer::finish_in_place`]
     /// returns the output with everything that was drained appended.
     ///
-    /// The capacity of `output` is used (zeroed as it is needed), it only grows if more is decoded
-    /// than fits, which callers treat as an error.
+    /// The capacity of `output` is used, it only grows if more is decoded than fits, which callers
+    /// treat as an error.
     pub fn start_in_place(&mut self, output: Vec<u8>) {
         debug_assert_eq!(self.buffer.len(), 0);
         let start = output.len();
         self.buffer = Storage::Linear(LinearBuffer {
             data: output,
             window_start: start,
-            end: start,
         });
     }
 
@@ -365,6 +364,38 @@ impl DecodeBuffer {
             .write(&linear.data[linear.window_start..linear.window_start + amount]);
         linear.window_start += amount;
         amount
+    }
+
+    /// While decoding in place and if there is room for `room` more bytes and what copies may
+    /// write past them: the output, its length and where the window starts.
+    #[inline(always)]
+    pub(crate) fn in_place_room(&mut self, room: usize) -> Option<(*mut u8, usize, usize)> {
+        match &mut self.buffer {
+            Storage::Linear(linear) if linear.has_room_for_wildcopy(room) => Some((
+                linear.data.as_mut_ptr(),
+                linear.data.len(),
+                linear.window_start,
+            )),
+            _ => None,
+        }
+    }
+
+    /// While decoding in place: makes the output `end` bytes long, after bytes have been written
+    /// to the pointer [`DecodeBuffer::in_place_room`] returned.
+    ///
+    /// # Safety
+    /// `end` must be at least the current length, the bytes up to `end` must have been written
+    /// and fit in the capacity.
+    #[inline(always)]
+    pub(crate) unsafe fn set_in_place_end(&mut self, end: usize) {
+        let Storage::Linear(linear) = &mut self.buffer else {
+            unreachable!("not decoding in place");
+        };
+        let old = linear.data.len();
+        debug_assert!(end >= old && end <= linear.data.capacity());
+        // SAFETY: guaranteed by the caller
+        unsafe { linear.data.set_len(end) };
+        self.total_output_counter += (end - old) as u64;
     }
 
     /// How much of the output (including what it held before) is drained while decoding in place
@@ -404,7 +435,7 @@ impl Storage {
     fn len(&self) -> usize {
         match self {
             Storage::Ring(ring) => ring.len(),
-            Storage::Linear(linear) => linear.end - linear.window_start,
+            Storage::Linear(linear) => linear.data.len() - linear.window_start,
         }
     }
 
@@ -412,7 +443,7 @@ impl Storage {
         match self {
             Storage::Ring(ring) => ring.clear(),
             // Like the ring buffer, data that was not drained is dropped
-            Storage::Linear(linear) => linear.end = linear.window_start,
+            Storage::Linear(linear) => linear.data.truncate(linear.window_start),
         }
     }
 
@@ -437,8 +468,9 @@ impl Storage {
             Storage::Ring(ring) => ring.extend_and_fill(fill_with, fill_length),
             Storage::Linear(linear) => {
                 linear.reserve(fill_length);
-                linear.data[linear.end..linear.end + fill_length].fill(fill_with);
-                linear.end += fill_length;
+                linear
+                    .data
+                    .resize(linear.data.len() + fill_length, fill_with);
             }
         }
     }
@@ -452,10 +484,11 @@ impl Storage {
             Storage::Ring(ring) => ring.extend_from_reader(read, fill_length),
             Storage::Linear(linear) => {
                 linear.reserve(fill_length);
+                let end = linear.data.len();
+                linear.data.resize(end + fill_length, 0);
                 // Like the ring buffer, nothing is added if reading fails
-                read.read_exact(&mut linear.data[linear.end..linear.end + fill_length])?;
-                linear.end += fill_length;
-                Ok(())
+                read.read_exact(&mut linear.data[end..])
+                    .inspect_err(|_| linear.data.truncate(end))
             }
         }
     }
@@ -463,7 +496,7 @@ impl Storage {
     fn as_slices(&self) -> (&[u8], &[u8]) {
         match self {
             Storage::Ring(ring) => ring.as_slices(),
-            Storage::Linear(linear) => (&linear.data[linear.window_start..linear.end], &[]),
+            Storage::Linear(linear) => (&linear.data[linear.window_start..], &[]),
         }
     }
 
@@ -471,7 +504,7 @@ impl Storage {
         match self {
             Storage::Ring(ring) => ring.drop_first_n(amount),
             Storage::Linear(linear) => {
-                linear.window_start += usize::min(amount, linear.end - linear.window_start)
+                linear.window_start += usize::min(amount, linear.data.len() - linear.window_start)
             }
         }
     }
@@ -479,52 +512,42 @@ impl Storage {
 
 /// Decoded data kept in the output, see [`DecodeBuffer::start_in_place`].
 ///
-/// `data[..window_start]` is the output so far, `data[window_start..end]` is what the ring buffer
-/// would hold. The rest of `data` is room for more (zeroed as it is needed, or left over), which
-/// lets copies run past their end in fixed size chunks where there is room.
+/// `data[..window_start]` is the output so far, `data[window_start..]` is what the ring buffer
+/// would hold. The spare capacity of `data` is room for more, which lets copies run past their
+/// end in fixed size chunks where there is room.
 struct LinearBuffer {
     data: Vec<u8>,
     window_start: usize,
-    end: usize,
 }
 
 impl LinearBuffer {
-    /// Copies are done in chunks of this size where there is room for them
-    const CHUNK: usize = 16;
-
     /// Makes room for `amount` more bytes
     #[inline(always)]
     fn reserve(&mut self, amount: usize) {
-        if self.data.len() < self.end + amount {
-            self.make_room(self.end + amount);
+        if self.data.capacity() - self.data.len() < amount {
+            self.grow(amount);
         }
     }
 
-    /// Zeroes more of the capacity, so its size is at least `needed`
+    /// More is decoded than fits, which is an error for the caller. It stops decoding soon, but
+    /// how soon depends on the window. Grow by a quarter (at least a block), so this neither
+    /// reallocates too often nor allocates much more than needed.
     #[cold]
     #[inline(never)]
-    fn make_room(&mut self, needed: usize) {
-        // Zero in steps of a MiB (and a chunk more, so copies can overshoot), so the zeroing
-        // costs about as much as the decoded size, no matter how large the capacity is
-        let step = needed.max(self.data.len() + (1 << 20)) + Self::CHUNK;
-        let capacity = self.data.capacity();
-        if needed <= capacity {
-            self.data.resize(usize::min(step, capacity), 0);
-        } else {
-            // More is decoded than fits, which is an error for the caller. It stops decoding soon,
-            // but how soon depends on the window. Grow by a quarter (at least a block), so this
-            // neither reallocates too often nor allocates much more than needed.
-            let grow = usize::max(crate::common::MAX_BLOCK_SIZE as usize, self.data.len() / 4);
-            let new_len = usize::max(needed, self.data.len() + grow);
-            self.data.reserve_exact(new_len - self.data.len());
-            self.data.resize(new_len, 0);
-        }
+    fn grow(&mut self, amount: usize) {
+        let grow = usize::max(crate::common::MAX_BLOCK_SIZE as usize, self.data.len() / 4);
+        self.data.reserve_exact(usize::max(amount, grow));
+    }
+
+    /// Whether `amount` bytes and what copies of them may write past their end fit
+    #[inline(always)]
+    fn has_room_for_wildcopy(&self, amount: usize) -> bool {
+        self.data.capacity() - self.data.len() >= amount + WILDCOPY_OVERLENGTH
     }
 
     fn extend(&mut self, data: &[u8]) {
         self.reserve(data.len());
-        self.data[self.end..self.end + data.len()].copy_from_slice(data);
-        self.end += data.len();
+        self.data.extend_from_slice(data);
     }
 
     /// Like [`RingBuffer::extend_from_prefix`]: appends `data[..len]`, the rest of `data` allows
@@ -532,53 +555,138 @@ impl LinearBuffer {
     #[inline(always)]
     fn extend_from_prefix(&mut self, data: &[u8], len: usize) {
         assert!(len <= data.len());
-        self.reserve(len);
-        let chunked_len = len.next_multiple_of(Self::CHUNK);
-        if chunked_len <= data.len() && self.end + chunked_len <= self.data.len() {
-            for offset in (0..chunked_len).step_by(Self::CHUNK) {
-                let pos = self.end + offset;
-                self.data[pos..pos + Self::CHUNK]
-                    .copy_from_slice(&data[offset..offset + Self::CHUNK]);
+        if self.has_room_for_wildcopy(len)
+            && len.next_multiple_of(WILDCOPY_CHUNK).max(WILDCOPY_CHUNK) <= data.len()
+        {
+            let end = self.data.len();
+            // SAFETY: the chunks read from `data` stay within it (checked above), the chunks
+            // written stay within the capacity, which has WILDCOPY_OVERLENGTH bytes more than
+            // `len` (checked above), and the two don't overlap since `data` is borrowed.
+            // Everything up to `end + len` has been written when the length is set.
+            unsafe {
+                wildcopy(self.data.as_mut_ptr().add(end), data.as_ptr(), len);
+                self.data.set_len(end + len);
             }
         } else {
-            self.data[self.end..self.end + len].copy_from_slice(&data[..len]);
+            self.reserve(len);
+            self.data.extend_from_slice(&data[..len]);
         }
-        self.end += len;
     }
 
     /// Appends `match_length` bytes copied from `offset` bytes back.
-    /// `offset` must be at most `self.end - self.window_start`.
+    /// `offset` must be at most `self.data.len() - self.window_start`.
     #[inline(always)]
     fn repeat(&mut self, offset: usize, match_length: usize) {
-        debug_assert!(offset <= self.end - self.window_start);
-        self.reserve(match_length);
-        let start = self.end - offset;
-        if offset >= Self::CHUNK
-            && self.end + match_length.next_multiple_of(Self::CHUNK) <= self.data.len()
-        {
-            // Each chunk is copied from data that is complete already, since the chunk starts at
-            // least a chunk before the end of what has been written
-            for copied in (0..match_length).step_by(Self::CHUNK) {
-                let (written, rest) = self.data.split_at_mut(self.end + copied);
-                rest[..Self::CHUNK]
-                    .copy_from_slice(&written[start + copied..start + copied + Self::CHUNK]);
+        debug_assert!(offset <= self.data.len() - self.window_start);
+        let end = self.data.len();
+        if offset > 0 && offset <= end && self.has_room_for_wildcopy(match_length) {
+            // SAFETY: the match is copied from the `offset` bytes before the end, which are in
+            // the output (checked above), the copy writes within the capacity, which has
+            // WILDCOPY_OVERLENGTH bytes more than `match_length` (checked above). Everything up
+            // to `end + match_length` has been written when the length is set.
+            unsafe {
+                copy_match(self.data.as_mut_ptr(), end, offset, match_length);
+                self.data.set_len(end + match_length);
             }
         } else {
+            self.reserve(match_length);
             // The match repeats the `offset` bytes at start. After each copy the repeated pattern
             // is longer, so the copies double in size (like in the ring buffer)
+            let start = end - offset;
             let mut copied = 0;
             while copied < match_length {
                 let chunk = usize::min(offset + copied, match_length - copied);
-                let (written, rest) = self.data.split_at_mut(self.end + copied);
-                rest[..chunk].copy_from_slice(&written[start..start + chunk]);
+                self.data.extend_from_within(start..start + chunk);
                 copied += chunk;
             }
         }
-        self.end += match_length;
     }
 }
 
-/// Like Write::write_all but returns partial write length even on error
+/// Copies in chunks of this size where there is room for them
+const WILDCOPY_CHUNK: usize = 16;
+
+/// How many bytes [`wildcopy`] and [`copy_match`] may write past the end of what they copy
+pub(crate) const WILDCOPY_OVERLENGTH: usize = 2 * WILDCOPY_CHUNK;
+
+/// Copies `len` bytes from `src` to `dst` in chunks of 16 bytes, so it writes up to
+/// 15 bytes too many (at least one chunk, even if `len` is 0) and reads as many too many.
+///
+/// # Safety
+/// `src` must be readable and `dst` writable for `len.next_multiple_of(16).max(16)` bytes, and
+/// if they overlap, `dst` must be at least 16 bytes after `src`, so every chunk is read
+/// before it is overwritten and after the chunks before it have been written.
+#[inline(always)]
+pub(crate) unsafe fn wildcopy(dst: *mut u8, src: *const u8, len: usize) {
+    let mut copied = 0;
+    loop {
+        // SAFETY: within the bounds the caller guarantees, the chunk doesn't overlap itself
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.add(copied), dst.add(copied), WILDCOPY_CHUNK);
+        }
+        copied += WILDCOPY_CHUNK;
+        if copied >= len {
+            break;
+        }
+    }
+}
+
+/// Copies a match: writes `match_length` bytes to `out + end`, each byte a copy of the one
+/// `offset` bytes before it. Writes up to [`WILDCOPY_OVERLENGTH`] bytes too many.
+///
+/// # Safety
+/// `offset` must be in `1..=end`, `out` must be readable for the `end` bytes before
+/// `out + end` and writable for `match_length + WILDCOPY_OVERLENGTH` bytes after it.
+#[inline(always)]
+pub(crate) unsafe fn copy_match(out: *mut u8, end: usize, offset: usize, match_length: usize) {
+    debug_assert!(offset > 0 && offset <= end);
+    // SAFETY: the caller guarantees the bounds, the comments below that the copies only read
+    // what has been written
+    unsafe {
+        let dst = out.add(end);
+        let src = dst.sub(offset);
+        if offset >= WILDCOPY_CHUNK {
+            // Each chunk is read from at least a chunk before it, so it is complete
+            wildcopy(dst, src, match_length);
+        } else if offset >= 8 {
+            copy_8_byte_chunks(dst, offset, match_length);
+        } else {
+            // The first 8 bytes one at a time. After that the pattern of `offset` bytes repeats
+            // at a distance of at least 8 bytes, so 8 byte chunks can be copied from there.
+            for i in 0..8 {
+                *dst.add(i) = *src.add(i);
+            }
+            if match_length > 8 {
+                // The smallest multiple of the offset that is at least 8, it is less than 8 more
+                // than the offset, so the chunks start within the pattern
+                const DISTANCE: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
+                copy_8_byte_chunks(dst.add(8), DISTANCE[offset], match_length - 8);
+            }
+        }
+    }
+}
+
+/// Copies `len` bytes to `dst` from `distance` bytes before it, in chunks of 8 bytes.
+///
+/// # Safety
+/// `distance` must be at least 8, the `distance` bytes before `dst` must be readable and
+/// `dst` writable for `len + 8` bytes.
+#[inline(always)]
+unsafe fn copy_8_byte_chunks(dst: *mut u8, distance: usize, len: usize) {
+    let mut copied = 0;
+    loop {
+        // SAFETY: each chunk is read from at least 8 bytes before it, so it doesn't overlap
+        // itself and the bytes have been written
+        unsafe {
+            core::ptr::copy_nonoverlapping(dst.add(copied).sub(distance), dst.add(copied), 8);
+        }
+        copied += 8;
+        if copied >= len {
+            break;
+        }
+    }
+}
+
 fn write_all_bytes(mut sink: impl Write, buf: &[u8]) -> (usize, Result<(), Error>) {
     let mut written = 0;
     while written < buf.len() {

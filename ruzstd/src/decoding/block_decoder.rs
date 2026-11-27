@@ -6,13 +6,14 @@ use super::super::blocks::sequence_section::SequencesHeader;
 use super::literals_section_decoder::decode_literals;
 use super::sequence_section_decoder::decode_sequences;
 use crate::common::MAX_BLOCK_SIZE;
+use crate::decoding::decode_buffer::WILDCOPY_OVERLENGTH;
 use crate::decoding::errors::DecodeSequenceError;
 use crate::decoding::errors::{
     BlockHeaderReadError, BlockSizeError, BlockTypeError, DecodeBlockContentError,
     DecompressBlockError,
 };
 use crate::decoding::scratch::DecoderScratch;
-use crate::decoding::sequence_execution::SequenceExecutor;
+use crate::decoding::sequence_execution::{InPlaceSequenceExecutor, SequenceExecutor};
 use crate::io::Read;
 
 pub struct BlockDecoder {
@@ -168,6 +169,11 @@ impl BlockDecoder {
             section.regenerated_size
         );
         assert!(bytes_used_in_literals_section == upper_limit_for_literals as u32);
+        let literals_len = workspace.literals_buffer.len();
+        // Room for copying the literals in chunks that run past their end
+        workspace
+            .literals_buffer
+            .resize(literals_len + WILDCOPY_OVERLENGTH, 0);
 
         let raw = &raw[upper_limit_for_literals..];
         vprintln!("Slice for sequences with headers: {}", raw.len());
@@ -191,14 +197,25 @@ impl BlockDecoder {
         vprintln!("Slice for sequences: {}", raw.len());
 
         if seq_section.num_sequences != 0 {
-            let mut executor = SequenceExecutor::new(
+            if let Some(mut executor) = InPlaceSequenceExecutor::new(
                 &mut workspace.buffer,
                 &workspace.literals_buffer,
+                literals_len,
                 &mut workspace.offset_hist,
                 max_block_decoded_len,
-            );
-            decode_sequences(&seq_section, raw, &mut workspace.fse, &mut executor)?;
-            executor.finish()?;
+            ) {
+                decode_sequences(&seq_section, raw, &mut workspace.fse, &mut executor)?;
+                executor.finish()?;
+            } else {
+                let mut executor = SequenceExecutor::new(
+                    &mut workspace.buffer,
+                    &workspace.literals_buffer[..literals_len],
+                    &mut workspace.offset_hist,
+                    max_block_decoded_len,
+                );
+                decode_sequences(&seq_section, raw, &mut workspace.fse, &mut executor)?;
+                executor.finish()?;
+            }
         } else {
             if !raw.is_empty() {
                 return Err(DecompressBlockError::DecodeSequenceError(
@@ -207,7 +224,9 @@ impl BlockDecoder {
                     },
                 ));
             }
-            workspace.buffer.push(&workspace.literals_buffer);
+            workspace
+                .buffer
+                .push(&workspace.literals_buffer[..literals_len]);
         }
 
         Ok(())
