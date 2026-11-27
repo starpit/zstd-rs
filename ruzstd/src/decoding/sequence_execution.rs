@@ -300,35 +300,33 @@ impl
 /// before you get a functional number.
 #[inline(always)]
 pub(crate) fn do_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
-    if offset_value > 3 {
-        // A new offset, the common case
-        let actual_offset = offset_value - 3;
-        scratch[2] = scratch[1];
-        scratch[1] = scratch[0];
-        scratch[0] = actual_offset;
-        return actual_offset;
-    }
-    // A repeat offset. Without literals, the repeat offsets are shifted by one: 1 means the
-    // second most recent offset, 2 the third and 3 the most recent minus one.
-    let idx = (offset_value - 1 + u32::from(lit_len == 0)) as usize;
-    // Constant indices, so the history can stay in registers
-    let actual_offset = match idx {
-        0 => scratch[0],
-        1 => scratch[1],
-        2 => scratch[2],
-        // A malformed dictionary can seed scratch[0] with 0; saturate so this
-        // resolves to 0 (rejected upstream as ZeroOffset) instead of
-        // underflowing. See #115.
-        _ => scratch[0].saturating_sub(1),
+    // Without branches (on data that is hard to predict, like how often repeat offsets are
+    // used), only selects. A repeat offset is an index into the history, shifted by one
+    // without literals: 1 means the second most recent offset, 2 the third and 3 the most
+    // recent minus one.
+    let [r0, r1, r2] = *scratch;
+    let is_new = offset_value > 3;
+    let idx = offset_value.wrapping_sub(1) + u32::from(lit_len == 0);
+    let repeat = if idx == 1 { r1 } else { r0 };
+    let repeat = if idx == 2 { r2 } else { repeat };
+    // A malformed dictionary can seed scratch[0] with 0; saturate so this
+    // resolves to 0 (rejected upstream as ZeroOffset) instead of
+    // underflowing. See #115.
+    let repeat = if idx == 3 {
+        r0.saturating_sub(1)
+    } else {
+        repeat
     };
-    // The offset used moves to the front
-    if idx != 0 {
-        if idx != 1 {
-            scratch[2] = scratch[1];
-        }
-        scratch[1] = scratch[0];
-        scratch[0] = actual_offset;
-    }
+    let actual_offset = if is_new { offset_value - 3 } else { repeat };
+    // The offset used moves to the front, the ones before it move back by one (a new offset
+    // moves all back, like the repeat offsets at index 2 and 3)
+    let shift_from_1 = is_new || idx >= 2;
+    let shift_from_0 = is_new || idx >= 1;
+    *scratch = [
+        actual_offset,
+        if shift_from_0 { r0 } else { r1 },
+        if shift_from_1 { r1 } else { r2 },
+    ];
     actual_offset
 }
 
