@@ -151,13 +151,11 @@ impl<'s> BitReaderReversed<'s> {
     /// Caller is responsible for making sure that `sum` many bits have been refilled.
     #[inline(always)]
     pub fn peek_bits_triple(&mut self, sum: u8, n1: u8, n2: u8, n3: u8) -> (u64, u64, u64) {
-        if sum == 0 {
-            return (0, 0, 0);
-        }
         // all_three contains bits like this: |XXXX..XXX111122223333|
         // Where XXX are already consumed bytes, 1/2/3 are bits of the respective value
-        // Lower bits are to the right
-        let all_three = self.bit_container >> (64 - self.bits_consumed - sum);
+        // Lower bits are to the right. The shift is only 64 (masked to 0) if nothing is consumed
+        // and nothing is read, then the masks below are 0.
+        let all_three = self.bit_container >> ((64 - self.bits_consumed - sum) & 63);
 
         let mask1 = (1u64 << n1) - 1u64;
         let shift_by1 = n3 + n2;

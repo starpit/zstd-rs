@@ -1,9 +1,11 @@
 //! Structures that wrap around various decoders to make decoding easier.
 
 use super::decode_buffer::DecodeBuffer;
+use super::sequence_section_decoder::{SeqEntry, SeqTable, SEQ_TABLE_SIZE};
 use crate::decoding::dictionary::Dictionary;
 use crate::fse::FSETable;
 use crate::huff0::HuffmanTable;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::blocks::sequence_section::{
@@ -30,14 +32,7 @@ impl DecoderScratch {
             huf: HuffmanScratch {
                 table: HuffmanTable::new(),
             },
-            fse: FSEScratch {
-                offsets: FSETable::new(MAX_OFFSET_CODE),
-                of_rle: None,
-                literal_lengths: FSETable::new(MAX_LITERAL_LENGTH_CODE),
-                ll_rle: None,
-                match_lengths: FSETable::new(MAX_MATCH_LENGTH_CODE),
-                ml_rle: None,
-            },
+            fse: FSEScratch::new(),
             buffer: DecodeBuffer::new(window_size),
             offset_hist: [1, 4, 8],
 
@@ -59,6 +54,7 @@ impl DecoderScratch {
         self.fse.ll_rle = None;
         self.fse.ml_rle = None;
         self.fse.of_rle = None;
+        self.fse.seq_tables_stale = [true; 3];
 
         self.huf.table.reset();
     }
@@ -99,6 +95,13 @@ pub struct FSEScratch {
     pub ll_rle: Option<u8>,
     pub match_lengths: FSETable,
     pub ml_rle: Option<u8>,
+    /// The tables above, as the sequence decoding loop uses them
+    pub ll_seq: Box<SeqTable>,
+    pub ml_seq: Box<SeqTable>,
+    pub of_seq: Box<SeqTable>,
+    /// Which of the sequence tables (literal lengths, match lengths, offsets) need to be built
+    /// anew from their FSE table
+    pub seq_tables_stale: [bool; 3],
 }
 
 impl FSEScratch {
@@ -110,6 +113,10 @@ impl FSEScratch {
             ll_rle: None,
             match_lengths: FSETable::new(MAX_MATCH_LENGTH_CODE),
             ml_rle: None,
+            ll_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
+            ml_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
+            of_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
+            seq_tables_stale: [true; 3],
         }
     }
 
@@ -120,6 +127,7 @@ impl FSEScratch {
         self.of_rle = other.of_rle;
         self.ll_rle = other.ll_rle;
         self.ml_rle = other.ml_rle;
+        self.seq_tables_stale = [true; 3];
     }
 }
 

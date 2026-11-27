@@ -7,7 +7,8 @@ use crate::blocks::sequence_section::{
     MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, MAX_OFFSET_CODE,
 };
 use crate::decoding::errors::DecodeSequenceError;
-use crate::fse::FSEDecoder;
+use crate::decoding::errors::FSEDecoderError;
+use crate::fse::{FSEDecoder, FSETable};
 #[cfg(test)]
 use alloc::vec::Vec;
 
@@ -59,6 +60,7 @@ pub fn decode_sequences<E: From<DecodeSequenceError>>(
     if scratch.ll_rle.is_some() || scratch.ml_rle.is_some() || scratch.of_rle.is_some() {
         decode_sequences_with_rle(section, &mut br, scratch, execute)
     } else {
+        update_seq_tables(scratch);
         decode_sequences_without_rle(section, &mut br, scratch, execute)
     }
 }
@@ -170,6 +172,114 @@ fn decode_sequences_with_rle<E: From<DecodeSequenceError>>(
     }
 }
 
+/// A state of the FSE table for literal lengths, match lengths or offsets, together with the
+/// value its code stands for. One lookup gives everything decoding a sequence needs (like
+/// `ZSTD_seqSymbol` in libzstd).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SeqEntry {
+    /// The value of the code, the extra bits are added to it
+    base_value: u32,
+    /// The next state is this plus the next `num_bits` bits
+    next_state_base: u16,
+    num_bits: u8,
+    /// How many extra bits follow for the value
+    extra_bits: u8,
+}
+
+/// Large enough for the largest accuracy log of the sequence tables (9), so states can be masked
+/// into range instead of checked
+pub const SEQ_TABLE_SIZE: usize = 1 << LL_MAX_LOG;
+pub type SeqTable = [SeqEntry; SEQ_TABLE_SIZE];
+
+/// Fills `table` from the FSE table `fse`, `value` gives the base value and number of extra bits of
+/// a code
+fn build_seq_table(fse: &FSETable, table: &mut SeqTable, value: impl Fn(u8) -> (u32, u8)) {
+    for (entry, state) in table.iter_mut().zip(&fse.decode) {
+        let (base_value, extra_bits) = value(state.symbol);
+        *entry = SeqEntry {
+            base_value,
+            next_state_base: state.base_line as u16,
+            num_bits: state.num_bits,
+            extra_bits,
+        };
+    }
+}
+
+/// Brings the sequence tables up to date with the FSE tables they are built from
+fn update_seq_tables(scratch: &mut FSEScratch) {
+    let [ll, ml, of] = scratch.seq_tables_stale;
+    if ll {
+        build_seq_table(
+            &scratch.literal_lengths,
+            &mut scratch.ll_seq,
+            lookup_ll_code,
+        );
+    }
+    if ml {
+        build_seq_table(&scratch.match_lengths, &mut scratch.ml_seq, lookup_ml_code);
+    }
+    if of {
+        // Offset codes above MAX_OFFSET_CODE can't be in the table, see FSETable::new
+        build_seq_table(&scratch.offsets, &mut scratch.of_seq, |code| {
+            (1u32 << code, code)
+        });
+    }
+    scratch.seq_tables_stale = [false; 3];
+}
+
+/// Decodes the sequence at the current states and, if `UPDATE`, moves to the next states.
+/// With `UNCHECKED`, the caller makes sure there are enough bytes left for unchecked refills.
+#[inline(always)]
+fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
+    br: &mut BitReaderReversed<'_>,
+    tables: [&SeqTable; 3],
+    states: &mut [usize; 3],
+) -> Sequence {
+    let [ll_table, ml_table, of_table] = tables;
+    if UNCHECKED {
+        br.refill_unchecked();
+    } else {
+        br.refill();
+    }
+    let ll = ll_table[states[0] & (SEQ_TABLE_SIZE - 1)];
+    let ml = ml_table[states[1] & (SEQ_TABLE_SIZE - 1)];
+    let of = of_table[states[2] & (SEQ_TABLE_SIZE - 1)];
+
+    // After a refill at least 56 bits are available. Long literal runs and matches far back
+    // can need more extra bits than that (up to 16 + 16 + 31), those are read with refills
+    // in between.
+    let (of_add, ml_add, ll_add) = if of.extra_bits + ml.extra_bits + ll.extra_bits <= 56 {
+        br.get_bits_triple_unchecked(of.extra_bits, ml.extra_bits, ll.extra_bits)
+    } else {
+        br.get_bits_triple(of.extra_bits, ml.extra_bits, ll.extra_bits)
+    };
+
+    if UPDATE {
+        // The states take at most 9 + 9 + 8 = 26 bits. After the refill above 56 bits were
+        // available, so another refill is only needed after more than 30 extra bits (like
+        // libzstd, which saves a load on the path from one state to the next).
+        if of.extra_bits + ml.extra_bits + ll.extra_bits > 56 - 26 {
+            if UNCHECKED {
+                br.refill_unchecked();
+            } else {
+                br.refill();
+            }
+        }
+        let (ll_bits, ml_bits, of_bits) =
+            br.get_bits_triple_unchecked(ll.num_bits, ml.num_bits, of.num_bits);
+        states[0] = ll.next_state_base as usize + ll_bits as usize;
+        states[1] = ml.next_state_base as usize + ml_bits as usize;
+        states[2] = of.next_state_base as usize + of_bits as usize;
+    }
+
+    Sequence {
+        ll: ll.base_value + ll_add as u32,
+        ml: ml.base_value + ml_add as u32,
+        // Can't be 0: the extra bits are fewer than the bits of the base value
+        of: of.base_value + of_add as u32,
+    }
+}
+
 #[inline(always)]
 fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     section: &SequencesHeader,
@@ -177,67 +287,43 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     scratch: &FSEScratch,
     mut execute: impl ExecuteSequence<E>,
 ) -> Result<(), E> {
-    let mut ll_dec = FSEDecoder::new(&scratch.literal_lengths);
-    let mut ml_dec = FSEDecoder::new(&scratch.match_lengths);
-    let mut of_dec = FSEDecoder::new(&scratch.offsets);
-
-    ll_dec.init_state(br).map_err(DecodeSequenceError::from)?;
-    of_dec.init_state(br).map_err(DecodeSequenceError::from)?;
-    ml_dec.init_state(br).map_err(DecodeSequenceError::from)?;
+    let mut states = [0; 3];
+    for (state, table) in [
+        (0, &scratch.literal_lengths),
+        (2, &scratch.offsets),
+        (1, &scratch.match_lengths),
+    ] {
+        if table.accuracy_log == 0 {
+            return Err(DecodeSequenceError::from(FSEDecoderError::TableIsUninitialized).into());
+        }
+        states[state] = br.get_bits(table.accuracy_log) as usize;
+    }
+    let tables = [&*scratch.ll_seq, &*scratch.ml_seq, &*scratch.of_seq];
 
     let mut seq_idx = 0;
     const UNROLL: u32 = 4;
 
-    // For each of the sequences we read a triple to update the fse states and one triple to decode the three parts of the sequence.
-    // The first read is bound by the tables maximum accuracy_log, which is 9 for literal and match length and 8 for offsets.
-    // The second read is bound by the additional bits literal/match length may need and the maximum supported offset.
-    // To be able to use refill_unchecked we need to make sure we have at least this amount left in the stream
-    //
-    // This means we would need to keep about 20 bytes in the stream to satisfy the maximum requirement
-    // Benchmarking shows that just checking against 32 is much cheaper and processing a few more sequences with the slower
-    // checked code is worth it
-    let max_bits_read_per_update = scratch.literal_lengths.accuracy_log
-        + scratch.match_lengths.accuracy_log
-        + scratch.offsets.accuracy_log;
-    let max_bits_read_per_triple = 16 + 16 + MAX_OFFSET_CODE;
-    let max_bits_read_per_loop =
-        max_bits_read_per_triple as u32 + max_bits_read_per_update as u32 * UNROLL;
-    let max_bytes_read_per_loop = max_bits_read_per_loop.div_ceil(8);
-    debug_assert!(max_bytes_read_per_loop <= 32);
-    const MAX_BYTES_READ_PER_LOOP: usize = 32;
+    // A sequence reads at most 56 bits after the first refill (more are read with checked
+    // refills) and 26 for the states after the second. Unchecked refills can't run out of input
+    // while four sequences read at most 4 * (56 + 26) bits, 41 bytes.
+    const MAX_BYTES_READ_PER_LOOP: usize = 48;
 
     if section.num_sequences > UNROLL {
         while seq_idx < section.num_sequences - UNROLL && br.byte_idx() > MAX_BYTES_READ_PER_LOOP {
-            br.refill_unchecked();
-            let sequence1 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
-            FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute.execute(sequence1)?;
-
-            br.refill_unchecked();
-            let sequence2 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
-            FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute.execute(sequence2)?;
-
-            br.refill_unchecked();
-            let sequence3 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
-            FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute.execute(sequence3)?;
-
-            br.refill_unchecked();
-            let sequence4 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
-            FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute.execute(sequence4)?;
-
+            for _ in 0..UNROLL {
+                let sequence = next_sequence::<true, true>(br, tables, &mut states);
+                execute.execute(sequence)?;
+            }
             seq_idx += UNROLL;
         }
     }
 
     while seq_idx < section.num_sequences {
-        br.refill();
-        let sequence = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
-        if seq_idx < section.num_sequences - 1 {
-            FSEDecoder::update_state_triple::<false>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-        }
+        let sequence = if seq_idx < section.num_sequences - 1 {
+            next_sequence::<false, true>(br, tables, &mut states)
+        } else {
+            next_sequence::<false, false>(br, tables, &mut states)
+        };
 
         execute.execute(sequence)?;
 
@@ -255,48 +341,6 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     } else {
         Ok(())
     }
-}
-
-#[inline(always)]
-/// Assumes the bitreader has been refilled before calling this
-fn decode_sequence_without_rle(
-    br: &mut BitReaderReversed<'_>,
-    ll_dec: &mut FSEDecoder<'_>,
-    ml_dec: &mut FSEDecoder<'_>,
-    of_dec: &mut FSEDecoder<'_>,
-) -> Result<Sequence, DecodeSequenceError> {
-    let ll_code = ll_dec.decode_symbol();
-    let ml_code = ml_dec.decode_symbol();
-    let of_code = of_dec.decode_symbol();
-
-    let (ll_value, ll_num_bits) = lookup_ll_code(ll_code);
-    let (ml_value, ml_num_bits) = lookup_ml_code(ml_code);
-
-    if of_code > MAX_OFFSET_CODE {
-        return Err(DecodeSequenceError::UnsupportedOffset {
-            offset_code: of_code,
-        });
-    }
-
-    // After a refill at least 56 bits are available. Long literal runs and matches far back
-    // can need more extra bits than that (up to 16 + 16 + 31), those are read with refills
-    // in between.
-    let (obits, ml_add, ll_add) = if of_code + ml_num_bits + ll_num_bits <= 56 {
-        br.get_bits_triple_unchecked(of_code, ml_num_bits, ll_num_bits)
-    } else {
-        br.get_bits_triple(of_code, ml_num_bits, ll_num_bits)
-    };
-    let offset = obits as u32 + (1u32 << of_code);
-
-    if offset == 0 {
-        return Err(DecodeSequenceError::ZeroOffset);
-    }
-
-    Ok(Sequence {
-        ll: ll_value + ll_add as u32,
-        ml: ml_value + ml_add as u32,
-        of: offset,
-    })
 }
 
 /// Look up the provided state value from a literal length table predefined
@@ -391,6 +435,7 @@ fn maybe_update_fse_tables(
             vprintln!("Updating ll table");
             vprintln!("Used bytes: {}", bytes);
             scratch.ll_rle = None;
+            scratch.seq_tables_stale[0] = true;
         }
         ModeType::RLE => {
             vprintln!("Use RLE ll table");
@@ -410,6 +455,7 @@ fn maybe_update_fse_tables(
                 &LITERALS_LENGTH_DEFAULT_DISTRIBUTION,
             )?;
             scratch.ll_rle = None;
+            scratch.seq_tables_stale[0] = true;
         }
         ModeType::Repeat => {
             vprintln!("Repeat ll table");
@@ -426,6 +472,7 @@ fn maybe_update_fse_tables(
             vprintln!("Used bytes: {}", bytes);
             bytes_read += bytes;
             scratch.of_rle = None;
+            scratch.seq_tables_stale[2] = true;
         }
         ModeType::RLE => {
             vprintln!("Use RLE of table");
@@ -444,6 +491,7 @@ fn maybe_update_fse_tables(
                 .offsets
                 .build_from_probabilities(OF_DEFAULT_ACC_LOG, &OFFSET_DEFAULT_DISTRIBUTION)?;
             scratch.of_rle = None;
+            scratch.seq_tables_stale[2] = true;
         }
         ModeType::Repeat => {
             vprintln!("Repeat of table");
@@ -460,6 +508,7 @@ fn maybe_update_fse_tables(
             vprintln!("Updating ml table");
             vprintln!("Used bytes: {}", bytes);
             scratch.ml_rle = None;
+            scratch.seq_tables_stale[1] = true;
         }
         ModeType::RLE => {
             vprintln!("Use RLE ml table");
@@ -478,6 +527,7 @@ fn maybe_update_fse_tables(
                 .match_lengths
                 .build_from_probabilities(ML_DEFAULT_ACC_LOG, &MATCH_LENGTH_DEFAULT_DISTRIBUTION)?;
             scratch.ml_rle = None;
+            scratch.seq_tables_stale[1] = true;
         }
         ModeType::Repeat => {
             vprintln!("Repeat ml table");
