@@ -277,11 +277,20 @@ impl FSETable {
         symbol: u8,
         writer: &mut BitWriter<V>,
     ) {
+        let (bits, num_bits) = self.transition(state, symbol);
+        writer.write_bits(bits, num_bits as usize);
+    }
+
+    /// Like [`FSETable::encode_symbol`] but returns the bits to write and how many there are
+    /// (at most the accuracy log) instead of writing them
+    #[inline(always)]
+    pub(crate) fn transition(&self, state: &mut u32, symbol: u8) -> (u32, u32) {
         let transform = self.transforms[symbol as usize];
         let num_bits = state.wrapping_add(transform.delta_nb_bits) >> 16;
-        writer.write_bits(*state & ((1 << num_bits) - 1), num_bits as usize);
+        let bits = *state & ((1 << num_bits) - 1);
         let slot = (*state >> num_bits) as i32 + transform.delta_find_state;
         *state = self.state_table[slot as usize];
+        (bits, num_bits)
     }
 
     /// Writes the final state, which the decoder reads first

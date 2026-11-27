@@ -415,8 +415,13 @@ impl SequenceCodes {
 
     #[inline(always)]
     fn write_extra_bits(&self, writer: &mut BitWriter<&mut Vec<u8>>) {
-        writer.write_bits(self.ll.extra_bits, self.ll.num_extra_bits as usize);
-        writer.write_bits(self.ml.extra_bits, self.ml.num_extra_bits as usize);
+        // Literal and match lengths have at most 16 extra bits each, so both fit into one write
+        let ll_bits = self.ll.num_extra_bits as u32;
+        let length_bits = self.ll.extra_bits as u64 | (self.ml.extra_bits as u64) << ll_bits;
+        writer.write_bits(
+            length_bits,
+            (ll_bits + self.ml.num_extra_bits as u32) as usize,
+        );
         writer.write_bits(self.of.extra_bits, self.of.num_extra_bits as usize);
     }
 }
@@ -437,9 +442,17 @@ fn encode_sequences(
     last.write_extra_bits(writer);
 
     for sequence in rest.iter().rev() {
-        of_table.encode_symbol(&mut of_state, sequence.of.code, writer);
-        ml_table.encode_symbol(&mut ml_state, sequence.ml.code, writer);
-        ll_table.encode_symbol(&mut ll_state, sequence.ll.code, writer);
+        // The state transitions take at most 8 + 9 + 9 bits, so they fit into one write
+        let (of_bits, of_num_bits) = of_table.transition(&mut of_state, sequence.of.code);
+        let (ml_bits, ml_num_bits) = ml_table.transition(&mut ml_state, sequence.ml.code);
+        let (ll_bits, ll_num_bits) = ll_table.transition(&mut ll_state, sequence.ll.code);
+        let state_bits = of_bits as u64
+            | (ml_bits as u64) << of_num_bits
+            | (ll_bits as u64) << (of_num_bits + ml_num_bits);
+        writer.write_bits(
+            state_bits,
+            (of_num_bits + ml_num_bits + ll_num_bits) as usize,
+        );
         sequence.write_extra_bits(writer);
     }
     ml_table.flush_state(ml_state, writer);
