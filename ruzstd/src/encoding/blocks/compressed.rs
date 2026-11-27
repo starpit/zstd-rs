@@ -43,18 +43,38 @@ impl BlockStateUpdate {
     }
 }
 
+/// Buffers [`compress_block`] needs for every block, kept to avoid allocating them again
+#[derive(Default)]
+pub(crate) struct BlockScratch {
+    literals: Vec<u8>,
+    sequences: Vec<crate::blocks::sequence_section::Sequence>,
+    codes: Vec<SequenceCodes>,
+}
+
 /// A block of [`crate::common::BlockType::Compressed`]
 ///
-/// Matches the data in the last space committed to the matcher, and writes the block body
+/// Matches the data in the last space committed to the matcher, and appends the block body
 /// (without the block header) to `output`.
 pub fn compress_block<M: Matcher>(
     state: &mut CompressState<M>,
     output: &mut Vec<u8>,
 ) -> BlockStateUpdate {
-    let mut literals_vec = Vec::new();
-    let mut sequences = Vec::new();
-    let mut offset_hist = state.offset_hist;
-    state.matcher.start_matching(|seq| match seq {
+    let CompressState {
+        matcher,
+        last_huff_table,
+        fse_tables,
+        offset_hist,
+        scratch,
+    } = state;
+    let BlockScratch {
+        literals: literals_vec,
+        sequences,
+        codes,
+    } = scratch;
+    literals_vec.clear();
+    sequences.clear();
+    let mut offset_hist = *offset_hist;
+    matcher.start_matching(|seq| match seq {
         Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
         Sequence::Triple {
             literals,
@@ -86,10 +106,9 @@ pub fn compress_block<M: Matcher>(
         // Huffman coding needs at least two different symbols
         rle_literals(literals_vec[0], literals_vec.len(), &mut writer);
     } else if literals_vec.len() > 1024 {
-        update.huff_table =
-            compress_literals(&literals_vec, state.last_huff_table.as_ref(), &mut writer);
+        update.huff_table = compress_literals(literals_vec, last_huff_table.as_ref(), &mut writer);
     } else {
-        raw_literals(&literals_vec, &mut writer);
+        raw_literals(literals_vec, &mut writer);
     }
 
     // sequences section
@@ -99,17 +118,18 @@ pub fn compress_block<M: Matcher>(
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
-        let codes: Vec<SequenceCodes> = sequences.iter().map(SequenceCodes::new).collect();
+        codes.clear();
+        codes.extend(sequences.iter().map(SequenceCodes::new));
         let mut ll_counts = [0usize; MAX_LITERAL_LENGTH_CODE as usize + 1];
         let mut ml_counts = [0usize; MAX_MATCH_LENGTH_CODE as usize + 1];
         let mut of_counts = [0usize; MAX_OFFSET_CODE as usize + 1];
-        for seq in &codes {
+        for seq in codes.iter() {
             ll_counts[seq.ll.code as usize] += 1;
             ml_counts[seq.ml.code as usize] += 1;
             of_counts[seq.of.code as usize] += 1;
         }
 
-        let tables = &state.fse_tables;
+        let tables = &*fse_tables;
         let ll_mode = choose_table(
             tables.ll_previous.as_ref(),
             &tables.ll_default,
@@ -136,7 +156,7 @@ pub fn compress_block<M: Matcher>(
         encode_table(&ml_mode, &mut writer);
 
         encode_sequences(
-            &codes,
+            codes,
             &mut writer,
             ll_mode.as_ref(),
             ml_mode.as_ref(),

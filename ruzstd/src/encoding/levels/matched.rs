@@ -41,15 +41,17 @@ pub fn compress_matched<M: Matcher>(
         header.serialize(output);
         output.push(rle_byte);
     } else {
-        // Compress as a standard compressed block
-        let mut compressed = Vec::new();
+        // Compress as a standard compressed block, directly behind a placeholder for the header
+        let header_pos = output.len();
+        output.extend_from_slice(&[0; 3]);
         state.matcher.commit_space(uncompressed_data);
-        let state_update = compress_block(state, &mut compressed);
-        let compressed_size = compressed.len();
+        let state_update = compress_block(state, output);
+        let compressed_size = output.len() - header_pos - 3;
         // If compression does not shrink the block, store it raw instead.
         // Also preserve the format guard that compressed blocks must not
         // exceed the maximum block size.
         if compressed_size >= block_size as usize || compressed_size > MAX_BLOCK_SIZE as usize {
+            output.truncate(header_pos);
             let header = BlockHeader {
                 last_block,
                 block_type: crate::blocks::block::BlockType::Raw,
@@ -65,9 +67,9 @@ pub fn compress_matched<M: Matcher>(
                 block_type: crate::blocks::block::BlockType::Compressed,
                 block_size: compressed_size as u32,
             };
-            // Write the header, then the block
-            header.serialize(output);
-            output.extend(compressed);
+            let mut header_bytes = Vec::with_capacity(3);
+            header.serialize(&mut header_bytes);
+            output[header_pos..header_pos + 3].copy_from_slice(&header_bytes);
             state_update.apply(state);
         }
     }

@@ -72,6 +72,7 @@ pub(crate) struct CompressState<M: Matcher> {
     pub(crate) fse_tables: FseTables,
     /// The three most recently used offsets, as the decoder will track them
     pub(crate) offset_hist: [u32; 3],
+    pub(crate) scratch: super::blocks::BlockScratch,
 }
 
 impl<M: Matcher> CompressState<M> {
@@ -81,6 +82,7 @@ impl<M: Matcher> CompressState<M> {
             last_huff_table: None,
             fse_tables: FseTables::new(),
             offset_hist: INITIAL_OFFSET_HIST,
+            scratch: Default::default(),
         }
     }
 
