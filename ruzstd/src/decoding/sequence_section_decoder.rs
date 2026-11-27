@@ -10,13 +10,28 @@ use crate::decoding::errors::DecodeSequenceError;
 use crate::fse::FSEDecoder;
 use alloc::vec::Vec;
 
+/// Receives the sequences [`decode_sequences`] decodes.
+///
+/// A trait instead of a closure, so implementations can make sure the execution is inlined
+/// into the decoding loop.
+pub trait ExecuteSequence<E> {
+    fn execute(&mut self, seq: Sequence) -> Result<(), E>;
+}
+
+impl<E, F: FnMut(Sequence) -> Result<(), E>> ExecuteSequence<E> for F {
+    #[inline(always)]
+    fn execute(&mut self, seq: Sequence) -> Result<(), E> {
+        self(seq)
+    }
+}
+
 /// Decode the provided source as a series of sequences, passing each one to `execute`
 /// as soon as it is decoded.
 pub fn decode_sequences<E: From<DecodeSequenceError>>(
     section: &SequencesHeader,
     source: &[u8],
     scratch: &mut FSEScratch,
-    execute: impl FnMut(Sequence) -> Result<(), E>,
+    execute: impl ExecuteSequence<E>,
 ) -> Result<(), E> {
     let bytes_read = maybe_update_fse_tables(section, source, scratch)?;
 
@@ -52,7 +67,7 @@ fn decode_sequences_with_rle<E: From<DecodeSequenceError>>(
     section: &SequencesHeader,
     br: &mut BitReaderReversed<'_>,
     scratch: &FSEScratch,
-    mut execute: impl FnMut(Sequence) -> Result<(), E>,
+    mut execute: impl ExecuteSequence<E>,
 ) -> Result<(), E> {
     let mut ll_dec = FSEDecoder::new(&scratch.literal_lengths);
     let mut ml_dec = FSEDecoder::new(&scratch.match_lengths);
@@ -141,7 +156,7 @@ fn decode_sequences_with_rle<E: From<DecodeSequenceError>>(
             return Err(DecodeSequenceError::NotEnoughBytesForNumSequences.into());
         }
 
-        execute(seq)?;
+        execute.execute(seq)?;
     }
 
     if br.bits_remaining() > 0 {
@@ -159,7 +174,7 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     section: &SequencesHeader,
     br: &mut BitReaderReversed<'_>,
     scratch: &FSEScratch,
-    mut execute: impl FnMut(Sequence) -> Result<(), E>,
+    mut execute: impl ExecuteSequence<E>,
 ) -> Result<(), E> {
     let mut ll_dec = FSEDecoder::new(&scratch.literal_lengths);
     let mut ml_dec = FSEDecoder::new(&scratch.match_lengths);
@@ -195,22 +210,22 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
             br.refill_unchecked();
             let sequence1 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute(sequence1)?;
+            execute.execute(sequence1)?;
 
             br.refill_unchecked();
             let sequence2 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute(sequence2)?;
+            execute.execute(sequence2)?;
 
             br.refill_unchecked();
             let sequence3 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute(sequence3)?;
+            execute.execute(sequence3)?;
 
             br.refill_unchecked();
             let sequence4 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-            execute(sequence4)?;
+            execute.execute(sequence4)?;
 
             seq_idx += UNROLL;
         }
@@ -223,7 +238,7 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
             FSEDecoder::update_state_triple::<false>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
         }
 
-        execute(sequence)?;
+        execute.execute(sequence)?;
 
         if br.bits_remaining() < 0 {
             return Err(DecodeSequenceError::NotEnoughBytesForNumSequences.into());

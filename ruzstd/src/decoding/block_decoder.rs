@@ -197,11 +197,7 @@ impl BlockDecoder {
                 &mut workspace.offset_hist,
                 max_block_decoded_len,
             );
-            decode_sequences(&seq_section, raw, &mut workspace.fse, |seq| {
-                executor
-                    .execute(seq)
-                    .map_err(DecompressBlockError::ExecuteSequencesError)
-            })?;
+            decode_sequences(&seq_section, raw, &mut workspace.fse, &mut executor)?;
             executor.finish()?;
         } else {
             if !raw.is_empty() {

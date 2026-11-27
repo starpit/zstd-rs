@@ -98,6 +98,21 @@ impl<'a> SequenceExecutor<'a> {
     }
 }
 
+impl
+    crate::decoding::sequence_section_decoder::ExecuteSequence<
+        crate::decoding::errors::DecompressBlockError,
+    > for &mut SequenceExecutor<'_>
+{
+    #[inline(always)]
+    fn execute(
+        &mut self,
+        seq: Sequence,
+    ) -> Result<(), crate::decoding::errors::DecompressBlockError> {
+        SequenceExecutor::execute(self, seq)
+            .map_err(crate::decoding::errors::DecompressBlockError::ExecuteSequencesError)
+    }
+}
+
 /// Update the most recently used offsets to reflect the provided offset value, and return the
 /// "actual" offset needed because offsets are not stored in a raw way, some transformations are needed
 /// before you get a functional number.
