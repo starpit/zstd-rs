@@ -178,12 +178,19 @@ impl HuffmanTable {
     /// Read from `source` and decode the input, populating the huffman decoding table.
     ///
     /// Returns the number of bytes read.
+    ///
+    /// If this fails the table is left empty (`max_num_bits == 0`), so a later treeless
+    /// literals section can't use a half built table.
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
         self.decode.clear();
 
-        let bytes_used = self.read_weights(source)?;
-        self.build_table_from_weights()?;
-        Ok(bytes_used)
+        let result = self
+            .read_weights(source)
+            .and_then(|bytes_used| self.build_table_from_weights().map(|()| bytes_used));
+        if result.is_err() {
+            self.reset();
+        }
+        result
     }
 
     /// Read weights from the provided source.
@@ -462,4 +469,24 @@ pub struct Entry {
 fn highest_bit_set(x: u32) -> u32 {
     assert!(x > 0);
     u32::BITS - x.leading_zeros()
+}
+
+#[test]
+fn failed_build_leaves_no_usable_table() {
+    // A valid table from the encoder
+    let data = b"aaaaaaaabbbbccd";
+    let encoder_table = crate::huff0::huff0_encoder::HuffmanTable::build_from_data(data);
+    let mut writer = crate::bit_io::BitWriter::new();
+    let mut encoder = crate::huff0::huff0_encoder::HuffmanEncoder::new(&encoder_table, &mut writer);
+    encoder.encode(data, true);
+    let encoded = writer.dump();
+
+    let mut table = HuffmanTable::new();
+    table.build_decoder(&encoded).unwrap();
+    assert!(table.max_num_bits > 0);
+
+    // A direct representation of 128 weights that is missing its bytes
+    assert!(table.build_decoder(&[255]).is_err());
+    assert_eq!(table.max_num_bits, 0);
+    assert!(table.decode.is_empty());
 }
