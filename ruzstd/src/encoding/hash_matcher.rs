@@ -64,9 +64,10 @@ impl Params for DoubleFastParams {
 
 /// Hashing reads 8 bytes at a time, positions closer than this to the end of a block are not matched
 const HASH_READ_SIZE: usize = 8;
-/// How much data beyond the window is kept before it is dropped.
-/// Dropping data moves the window to the front of the buffer, so it is done in batches.
-const COMPACTION_SLACK: usize = 4 * MAX_BLOCK_SIZE as usize;
+/// Dropping data that left the window moves the window to the front of the buffer, so it is only
+/// done once the buffer holds this many times the window size. This way each byte is moved
+/// about `1 / (COMPACTION_FACTOR - 1)` times.
+const COMPACTION_FACTOR: usize = 2;
 
 pub(crate) struct HashMatcher {
     strategy: Strategy,
@@ -131,9 +132,9 @@ impl HashMatcher {
     /// Appends the next block to the history. It is matched by the next call to
     /// [`HashMatcher::start_matching`] or [`HashMatcher::skip_matching`].
     pub(crate) fn add_block(&mut self, block: &[u8]) {
-        assert!(block.len() <= COMPACTION_SLACK);
+        assert!(block.len() <= MAX_BLOCK_SIZE as usize);
         let window_size = self.window_size();
-        if self.history.len() + block.len() > window_size + COMPACTION_SLACK {
+        if self.history.len() + block.len() > COMPACTION_FACTOR * window_size {
             let drop = self.history.len() - window_size;
             self.history.drain(..drop);
             // Positions before the new start of the history saturate to 0, which is a valid
@@ -507,7 +508,7 @@ mod tests {
         let first = random(block_size);
         let mut blocks = vec![first.clone()];
         // Enough data to push `first` out of the window and to force at least one compaction
-        for _ in 0..window_size / block_size + COMPACTION_SLACK / block_size + 1 {
+        for _ in 0..COMPACTION_FACTOR * window_size / block_size + 1 {
             blocks.push(random(block_size));
         }
         // A copy of a recent block must be found again, the copy of `first` must not
@@ -540,7 +541,7 @@ mod tests {
                 assert!(matched < 64, "{:?}: match beyond the window", strategy);
             }
         }
-        assert!(matcher.history.len() <= window_size + COMPACTION_SLACK);
+        assert!(matcher.history.len() <= COMPACTION_FACTOR * window_size);
         assert!(total > matcher.history.len(), "history was never compacted");
     }
 }
