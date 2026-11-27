@@ -261,6 +261,7 @@ impl HuffmanTable {
         // The symbols are looked up by `max_bits` bits, which can't index past the table
         assert!(max_bits > 0 && max_bits <= MAX_MAX_NUM_BITS);
         assert_eq!(table.len(), 1 << max_bits);
+        let words = DoubleEntry::as_u32s(table);
         let shift = 64 - max_bits as u32;
         let [out0, out1, out2, out3] = outs;
         // Where each stream writes next, and where its output ends
@@ -271,50 +272,43 @@ impl HuffmanTable {
         let ((mut op0, end0), (mut op1, end1), (mut op2, end2), (mut op3, end3)) =
             (range(out0), range(out1), range(out2), range(out3));
         let room = |op: *mut u8, end: *mut u8| end as usize - op as usize;
-        let [br0, br1, br2, br3] = brs;
 
-        while room(op0, end0) >= MAX_BYTES_PER_REFILL
-            && room(op1, end1) >= MAX_BYTES_PER_REFILL
-            && room(op2, end2) >= MAX_BYTES_PER_REFILL
-            && room(op3, end3) >= MAX_BYTES_PER_REFILL
-        {
-            br0.ensure_bits(56);
-            br1.ensure_bits(56);
-            br2.ensure_bits(56);
-            br3.ensure_bits(56);
-            // A 1 below the bits (the lowest bit is never looked up, at most 55 bits are),
-            // whose position after the lookups is the number of bits consumed (like libzstd)
-            let mut bits = [
-                br0.aligned_bits() | 1,
-                br1.aligned_bits() | 1,
-                br2.aligned_bits() | 1,
-                br3.aligned_bits() | 1,
-            ];
-            macro_rules! lookup {
-                ($stream:expr, $op:ident) => {
-                    // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
-                    // 1 << max_bits, the length of the table (asserted above)
-                    let entry = unsafe { *table.get_unchecked((bits[$stream] >> shift) as usize) };
-                    // SAFETY: at the start of the loop each stream had room for
-                    // MAX_BYTES_PER_REFILL bytes, LOOKUPS_PER_REFILL lookups advance by at most
-                    // 2 and write 2 bytes, so they stay within the stream's output
-                    unsafe {
-                        core::ptr::write_unaligned($op.cast::<[u8; 2]>(), entry.symbols);
-                        $op = $op.add(entry.length as usize);
-                    }
-                    bits[$stream] <<= entry.num_bits;
-                };
+        // A refill moves back by at most 7 bytes
+        if let Some(mut fast) = FastStreams::new(brs, 8) {
+            while room(op0, end0) >= MAX_BYTES_PER_REFILL
+                && room(op1, end1) >= MAX_BYTES_PER_REFILL
+                && room(op2, end2) >= MAX_BYTES_PER_REFILL
+                && room(op3, end3) >= MAX_BYTES_PER_REFILL
+                && fast.have(8)
+            {
+                let bits = &mut fast.bits;
+                macro_rules! lookup {
+                    ($stream:expr, $op:ident) => {
+                        // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
+                        // 1 << max_bits, the length of the table (asserted above)
+                        let entry =
+                            unsafe { *words.get_unchecked((bits[$stream] >> shift) as usize) };
+                        let [first, second, num_bits, length] = entry.to_ne_bytes();
+                        // SAFETY: at the start of the loop each stream had room for
+                        // MAX_BYTES_PER_REFILL bytes, LOOKUPS_PER_REFILL lookups advance by at most
+                        // 2 and write 2 bytes, so they stay within the stream's output
+                        unsafe {
+                            core::ptr::write_unaligned($op.cast::<[u8; 2]>(), [first, second]);
+                            $op = $op.add(length as usize);
+                        }
+                        // At most 11, so wrapping is the same (and needs no masking)
+                        bits[$stream] = bits[$stream].wrapping_shl(u32::from(num_bits));
+                    };
+                }
+                for _ in 0..LOOKUPS_PER_REFILL {
+                    lookup!(0, op0);
+                    lookup!(1, op1);
+                    lookup!(2, op2);
+                    lookup!(3, op3);
+                }
+                fast.refill();
             }
-            for _ in 0..LOOKUPS_PER_REFILL {
-                lookup!(0, op0);
-                lookup!(1, op1);
-                lookup!(2, op2);
-                lookup!(3, op3);
-            }
-            br0.consume(bits[0].trailing_zeros() as u8);
-            br1.consume(bits[1].trailing_zeros() as u8);
-            br2.consume(bits[2].trailing_zeros() as u8);
-            br3.consume(bits[3].trailing_zeros() as u8);
+            fast.finish(brs);
         }
 
         let done = |op: *mut u8, out: &[u8]| op as usize - out.as_ptr() as usize;
@@ -324,10 +318,10 @@ impl HuffmanTable {
             done(op2, out2),
             done(op3, out3),
         );
-        self.decode_stream_double(br0, &mut out0[done0..]);
-        self.decode_stream_double(br1, &mut out1[done1..]);
-        self.decode_stream_double(br2, &mut out2[done2..]);
-        self.decode_stream_double(br3, &mut out3[done3..]);
+        self.decode_stream_double(&mut brs[0], &mut out0[done0..]);
+        self.decode_stream_double(&mut brs[1], &mut out1[done1..]);
+        self.decode_stream_double(&mut brs[2], &mut out2[done2..]);
+        self.decode_stream_double(&mut brs[3], &mut out3[done3..]);
     }
 
     /// Decode exactly `outs[i].len()` symbols from `brs[i]` into `outs[i]`, for all four streams.
@@ -342,8 +336,8 @@ impl HuffmanTable {
         // The symbols are looked up by `max_bits` bits, which can't index past the table
         assert!(max_bits > 0 && max_bits <= MAX_MAX_NUM_BITS);
         assert_eq!(table.len(), 1 << max_bits);
+        let words = Entry::as_u16s(table);
         let [out0, out1, out2, out3] = outs;
-        let [br0, br1, br2, br3] = brs;
         let common = out0.len().min(out1.len()).min(out2.len()).min(out3.len());
 
         // Between refills each stream's bits stay left aligned in a register: the next symbol
@@ -351,45 +345,44 @@ impl HuffmanTable {
         // of the reference implementation this keeps the chain from one symbol to the next short.
         let shift = 64 - max_bits as u32;
         let mut i = 0;
-        while i + SYMBOLS_PER_REFILL <= common {
-            br0.ensure_bits(56);
-            br1.ensure_bits(56);
-            br2.ensure_bits(56);
-            br3.ensure_bits(56);
-            // A 1 below the bits (the lowest bit is never looked up, at most 55 bits are),
-            // whose position after the lookups is the number of bits consumed (like libzstd)
-            let mut bits = [
-                br0.aligned_bits() | 1,
-                br1.aligned_bits() | 1,
-                br2.aligned_bits() | 1,
-                br3.aligned_bits() | 1,
-            ];
-            macro_rules! decode_symbol {
-                ($stream:expr, $out:expr, $j:expr) => {
-                    // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
-                    // 1 << max_bits, the length of the table (asserted above)
-                    let entry = unsafe { *table.get_unchecked((bits[$stream] >> shift) as usize) };
-                    bits[$stream] <<= entry.num_bits;
-                    $out[$j] = entry.symbol;
-                };
+        // A refill moves back by at most 7 bytes
+        if let Some(mut fast) = FastStreams::new(brs, 8) {
+            while i + SYMBOLS_PER_REFILL <= common && fast.have(8) {
+                let bits = &mut fast.bits;
+                macro_rules! decode_symbol {
+                    ($stream:expr, $out:expr, $j:expr) => {
+                        // SAFETY: shifting a u64 right by 64 - max_bits leaves a value below
+                        // 1 << max_bits, the length of the table (asserted above)
+                        let entry =
+                            unsafe { *words.get_unchecked((bits[$stream] >> shift) as usize) };
+                        let [num_bits, symbol] = entry.to_ne_bytes();
+                        // At most 11, so wrapping is the same (and needs no masking)
+                        bits[$stream] = bits[$stream].wrapping_shl(u32::from(num_bits));
+                        $out[$j] = symbol;
+                    };
+                }
+                let (o0, o1, o2, o3) = (
+                    &mut out0[i..i + SYMBOLS_PER_REFILL],
+                    &mut out1[i..i + SYMBOLS_PER_REFILL],
+                    &mut out2[i..i + SYMBOLS_PER_REFILL],
+                    &mut out3[i..i + SYMBOLS_PER_REFILL],
+                );
+                for j in 0..SYMBOLS_PER_REFILL {
+                    decode_symbol!(0, o0, j);
+                    decode_symbol!(1, o1, j);
+                    decode_symbol!(2, o2, j);
+                    decode_symbol!(3, o3, j);
+                }
+                fast.refill();
+                i += SYMBOLS_PER_REFILL;
             }
-            for j in i..i + SYMBOLS_PER_REFILL {
-                decode_symbol!(0, out0, j);
-                decode_symbol!(1, out1, j);
-                decode_symbol!(2, out2, j);
-                decode_symbol!(3, out3, j);
-            }
-            br0.consume(bits[0].trailing_zeros() as u8);
-            br1.consume(bits[1].trailing_zeros() as u8);
-            br2.consume(bits[2].trailing_zeros() as u8);
-            br3.consume(bits[3].trailing_zeros() as u8);
-            i += SYMBOLS_PER_REFILL;
+            fast.finish(brs);
         }
 
-        self.decode_stream_single(br0, &mut out0[i..]);
-        self.decode_stream_single(br1, &mut out1[i..]);
-        self.decode_stream_single(br2, &mut out2[i..]);
-        self.decode_stream_single(br3, &mut out3[i..]);
+        self.decode_stream_single(&mut brs[0], &mut out0[i..]);
+        self.decode_stream_single(&mut brs[1], &mut out1[i..]);
+        self.decode_stream_single(&mut brs[2], &mut out2[i..]);
+        self.decode_stream_single(&mut brs[3], &mut out3[i..]);
     }
 
     /// Read from `source` and decode the input, populating the huffman decoding table.
@@ -680,16 +673,101 @@ impl Default for HuffmanTable {
 
 /// A single entry in the table contains the decoded symbol/literal and the
 /// size of the prefix code.
+///
+/// The fast loop reads an entry as one `u16` (see [`Entry::as_u16s`]).
 #[derive(Copy, Clone, Debug)]
+#[repr(C, align(2))]
 pub struct Entry {
-    /// The byte that the prefix code replaces during encoding.
-    symbol: u8,
     /// The number of bits the prefix code occupies.
     num_bits: u8,
+    /// The byte that the prefix code replaces during encoding.
+    symbol: u8,
+}
+
+impl Entry {
+    /// The entries as `u16`s, whose native endian bytes are `[num_bits, symbol]`
+    fn as_u16s(entries: &[Entry]) -> &[u16] {
+        // SAFETY: an Entry is two bytes without padding, aligned like a u16, and every value of
+        // its bytes is a valid u16
+        unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u16>(), entries.len()) }
+    }
+}
+
+/// The state of the four streams in the fast loops: like libzstd, a position in the source and
+/// the bits of the 8 bytes there, left aligned, with a 1 below them. The 1 moves up as bits are
+/// consumed, so its position is the number of bits consumed from those 8 bytes.
+struct FastStreams<'s> {
+    sources: [&'s [u8]; 4],
+    index: [usize; 4],
+    bits: [u64; 4],
+}
+
+impl<'s> FastStreams<'s> {
+    /// Takes the position of the streams, if they all have at least `min_index` bytes left
+    /// before it (and so can move back by `min_index - 1` bytes per refill)
+    #[inline(always)]
+    fn new(brs: &mut [BitReaderReversed<'s>; 4], min_index: usize) -> Option<Self> {
+        let mut index = [0; 4];
+        let mut bits = [0; 4];
+        let mut sources: [&[u8]; 4] = [&[]; 4];
+        for stream in 0..4 {
+            let (idx, consumed) = brs[stream].window()?;
+            if idx < min_index {
+                return None;
+            }
+            sources[stream] = brs[stream].source();
+            index[stream] = idx;
+            bits[stream] = Self::load(sources[stream], idx, consumed);
+        }
+        Some(FastStreams {
+            sources,
+            index,
+            bits,
+        })
+    }
+
+    /// The 8 bytes at `index` with a 1 below them, of which `consumed` are shifted out
+    #[inline(always)]
+    fn load(source: &[u8], index: usize, consumed: u8) -> u64 {
+        let bytes: [u8; 8] = core::convert::TryInto::try_into(&source[index..index + 8]).unwrap();
+        (u64::from_le_bytes(bytes) | 1) << consumed
+    }
+
+    /// Moves each stream back by the whole bytes it consumed and reads the 8 bytes there.
+    /// After at most 55 bits were consumed per stream, at least 56 are available again.
+    #[inline(always)]
+    fn refill(&mut self) {
+        for stream in 0..4 {
+            let consumed = self.bits[stream].trailing_zeros() as usize;
+            self.index[stream] -= consumed >> 3;
+            self.bits[stream] = Self::load(
+                self.sources[stream],
+                self.index[stream],
+                (consumed & 7) as u8,
+            );
+        }
+    }
+
+    /// Whether every stream has at least `min_index` bytes before its position
+    #[inline(always)]
+    fn have(&self, min_index: usize) -> bool {
+        self.index.iter().all(|&index| index >= min_index)
+    }
+
+    /// Hands the positions back to the readers
+    #[inline(always)]
+    fn finish(self, brs: &mut [BitReaderReversed<'s>; 4]) {
+        for stream in 0..4 {
+            brs[stream].set_window(self.index[stream], self.bits[stream].trailing_zeros() as u8);
+        }
+    }
 }
 
 /// An entry of the table with up to two symbols per entry
+///
+/// The fast loop reads an entry as one `u32` (see [`DoubleEntry::as_u32s`]).
 #[derive(Copy, Clone, Debug)]
+#[repr(C, align(4))]
 struct DoubleEntry {
     /// The symbols decoded, the second one only counts if `length` is 2
     symbols: [u8; 2],
@@ -697,6 +775,15 @@ struct DoubleEntry {
     num_bits: u8,
     /// How many symbols are decoded, 1 or 2
     length: u8,
+}
+
+impl DoubleEntry {
+    /// The entries as `u32`s, whose native endian bytes are `[symbol, symbol, num_bits, length]`
+    fn as_u32s(entries: &[DoubleEntry]) -> &[u32] {
+        // SAFETY: a DoubleEntry is four bytes without padding, aligned like a u32, and every
+        // value of its bytes is a valid u32
+        unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u32>(), entries.len()) }
+    }
 }
 
 /// The table with two symbols per entry is used if at least this share of its entries

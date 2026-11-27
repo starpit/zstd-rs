@@ -178,16 +178,38 @@ impl<'s> BitReaderReversed<'s> {
         (val1, val2, val3)
     }
 
-    /// Consume `n` bits from the source.
-    /// The bits that were not consumed yet, starting at the highest bit. Valid after a refill,
-    /// while fewer than 64 bits are consumed. Together with [`BitReaderReversed::consume`] this
-    /// lets a loop keep the bits in a register and shift them out itself.
+    /// For loops that read the source themselves (like the fast loops of libzstd): if the
+    /// container holds the 8 bytes of the source at some index, refills and returns that index
+    /// and how many bits of the container are consumed (less than 8). The loop hands the
+    /// position back with [`BitReaderReversed::set_window`].
     #[inline(always)]
-    pub fn aligned_bits(&self) -> u64 {
-        debug_assert!(self.bits_consumed < 64);
-        self.bit_container << self.bits_consumed
+    pub(crate) fn window(&mut self) -> Option<(usize, u8)> {
+        self.refill();
+        if self.extra_bits == 0 && self.bits_consumed < 8 && self.index + 8 <= self.source.len() {
+            Some((self.index, self.bits_consumed))
+        } else {
+            None
+        }
     }
 
+    /// The source this reads from
+    #[inline(always)]
+    pub(crate) fn source(&self) -> &'s [u8] {
+        self.source
+    }
+
+    /// Continues from the 8 bytes of the source at `index`, of which `consumed` bits are
+    /// consumed. `index` must be at most where [`BitReaderReversed::window`] was, at least 0 and
+    /// `consumed` at most 64.
+    #[inline(always)]
+    pub(crate) fn set_window(&mut self, index: usize, consumed: u8) {
+        debug_assert!(index <= self.index && consumed <= 64);
+        self.index = index;
+        self.bits_consumed = consumed;
+        self.bit_container = u64::from_le_bytes(self.source[index..index + 8].try_into().unwrap());
+    }
+
+    /// Consume `n` bits from the source.
     #[inline(always)]
     pub fn consume(&mut self, n: u8) {
         self.bits_consumed += n;
