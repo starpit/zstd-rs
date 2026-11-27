@@ -194,6 +194,13 @@ impl HashMatcher {
         } = self;
         let data = history.as_slice();
         let end = data.len();
+        // With the lengths known at compile time, the hashes are known to be in bounds
+        let table = &mut table[..1 << P::HASH_LOG];
+        let long_table = &mut long_table[..if P::LONG_HASH_LOG > 0 {
+            1 << P::LONG_HASH_LOG
+        } else {
+            0
+        }];
         // Positions starting at limit can't be hashed
         let limit = end.saturating_sub(HASH_READ_SIZE);
         // Whether `candidate` is a position a match for `pos` can refer to
