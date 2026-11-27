@@ -1,9 +1,10 @@
-//! The benchmark suite: compression and decompression at every level against libzstd, written as
-//! JSON into the bench data directory so results from different machines and commits can be
-//! compared (see `bench-data/README.md`).
+//! The benchmark suite: compression and decompression at every level against libzstd and the
+//! latest release of ruzstd, written as JSON into the bench data directory so results from
+//! different machines and commits can be compared (see `bench-data/README.md`).
 //!
 //! Run with `cargo bench --bench suite`. Configuration through environment variables:
-//! * `RUZSTD_BENCH_PROFILE`: `full` (default) or `quick` (fewer inputs, shorter runs, no libzstd)
+//! * `RUZSTD_BENCH_PROFILE`: `full` (default) or `quick` (fewer inputs, shorter runs, no libzstd
+//!   and no release)
 //! * `RUZSTD_BENCH_MACHINE`: a name for this machine, used for the output directory.
 //!   Defaults to a name derived from the CPU and OS (the hostname is not used).
 //! * `RUZSTD_BENCH_CORPUS`: a directory with more input files (default: `bench-data/corpus`)
@@ -11,14 +12,18 @@
 //! * `RUZSTD_BENCH_KIND`: `runs` (default) or `stack` (used by `scripts/bench-stack.sh`)
 //! * `RUZSTD_BENCH_OUT`: where to write the JSON instead of
 //!   `<bench data directory>/<machine>/<kind>/<commit>-<profile>.json`
-//! * `RUZSTD_BENCH_REFERENCE`: `0` to skip libzstd
+//! * `RUZSTD_BENCH_REFERENCE`: `0` to skip libzstd and the release
 //! * `RUZSTD_BENCH_THREADS`: threads for the multithreaded cases (default: all cores)
 //! * `RUZSTD_BENCH_COMMIT`: the commit being measured (default: `HEAD` of the checkout)
+//! * `RUZSTD_BENCH_INPUTS`: only measure the inputs whose names contain one of these
+//!   comma separated words (default: all of the profile)
 //!
 //! The harness only uses API that exists on every commit it is meant to measure, so the same file
 //! can be copied into older checkouts (see `scripts/bench-stack.sh`). Levels that are not
 //! implemented there are recorded as such. `compress_to_vec_parallel` is measured unless compiled
-//! with `--cfg ruzstd_no_parallel` (for commits that don't have it).
+//! with `--cfg ruzstd_no_parallel` (for commits that don't have it). The release (the
+//! `ruzstd_release` dev-dependency) is measured unless compiled with `--cfg ruzstd_no_release`
+//! (for commits whose manifest doesn't have it).
 
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -247,7 +252,7 @@ fn record(results: &mut Vec<String>, case: Case<'_>, outcome: Result<Measurement
         }
     };
     eprintln!(
-        "{:<24} {:<7} {:<10} {:<8} {:>3}T {:<14} {}",
+        "{:<24} {:<14} {:<10} {:<8} {:>3}T {:<14} {}",
         case.input.name,
         case.implementation,
         case.operation,
@@ -273,6 +278,63 @@ fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             format!("panic: {}", message)
         }
     })
+}
+
+/// The latest release of ruzstd (the `ruzstd_release` dev-dependency), measured like this checkout
+#[cfg(not(ruzstd_no_release))]
+mod release {
+    use ruzstd_release::decoding::FrameDecoder;
+    use ruzstd_release::encoding::{compress_to_vec, CompressionLevel};
+
+    pub const AVAILABLE: bool = true;
+
+    pub fn compress(data: &[u8], level: &str) -> Vec<u8> {
+        let level = match level {
+            "Fastest" => CompressionLevel::Fastest,
+            "Default" => CompressionLevel::Default,
+            "Better" => CompressionLevel::Better,
+            "Best" => CompressionLevel::Best,
+            _ => unreachable!(),
+        };
+        compress_to_vec(data, level)
+    }
+
+    pub fn decompress(frame: &[u8], len: usize) -> usize {
+        let mut decoder = FrameDecoder::new();
+        let mut output = Vec::with_capacity(len);
+        decoder.decode_all_to_vec(frame, &mut output).unwrap();
+        output.len()
+    }
+
+    /// The version in the manifest
+    pub fn version() -> String {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .unwrap_or_default();
+        manifest
+            .lines()
+            .find(|line| line.starts_with("ruzstd_release"))
+            .and_then(|line| line.split("version = \"").nth(1))
+            .and_then(|rest| rest.split('"').next())
+            .map(|version| version.trim_start_matches('=').to_string())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(ruzstd_no_release)]
+mod release {
+    pub const AVAILABLE: bool = false;
+
+    pub fn compress(_: &[u8], _: &str) -> Vec<u8> {
+        unreachable!()
+    }
+
+    pub fn decompress(_: &[u8], _: usize) -> usize {
+        unreachable!()
+    }
+
+    pub fn version() -> String {
+        String::new()
+    }
 }
 
 fn ruzstd_decompress(frame: &[u8], len: usize) -> usize {
@@ -318,6 +380,23 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
             case("ruzstd", "compress", level_name, 1, None),
             outcome,
         );
+
+        // The release, single threaded (it has no multithreaded compression). Levels it doesn't
+        // implement are recorded as such.
+        if profile.reference && release::AVAILABLE {
+            let outcome = catch(|| release::compress(data, level_name)).and_then(|frame| {
+                let roundtrip = catch(|| ruzstd_decompress(&frame, data.len()))?;
+                assert_eq!(roundtrip, data.len());
+                Ok(measure(profile, || {
+                    release::compress(data, level_name).len()
+                }))
+            });
+            record(
+                results,
+                case("ruzstd-release", "compress", level_name, 1, None),
+                outcome,
+            );
+        }
 
         // Multithreaded
         if threads > 1 {
@@ -384,6 +463,15 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
             case("ruzstd", "decompress", "", 1, Some(frame_name)),
             outcome,
         );
+        if profile.reference && release::AVAILABLE {
+            let outcome = catch(|| release::decompress(frame, data.len()))
+                .map(|_| measure(profile, || release::decompress(frame, data.len())));
+            record(
+                results,
+                case("ruzstd-release", "decompress", "", 1, Some(frame_name)),
+                outcome,
+            );
+        }
         if profile.reference {
             let outcome = Ok(measure(profile, || {
                 zstd::bulk::decompress(frame, data.len()).unwrap().len()
@@ -662,7 +750,11 @@ fn main() {
     // Unimplemented levels of older commits panic, which is reported in the results instead
     std::panic::set_hook(Box::new(|_| {}));
 
-    let inputs = inputs(&profile, &corpus);
+    let mut inputs = inputs(&profile, &corpus);
+    if let Ok(filter) = std::env::var("RUZSTD_BENCH_INPUTS") {
+        let words: Vec<&str> = filter.split(',').filter(|w| !w.is_empty()).collect();
+        inputs.retain(|input| words.iter().any(|w| input.name.contains(w)));
+    }
     eprintln!(
         "{} profile, {} threads, commit {}{}, {} inputs",
         profile.name,
@@ -694,7 +786,7 @@ fn main() {
     let json = format!(
         "{{\"schema\":1,\"kind\":{},\"profile\":{},\"timestamp\":{},\"commit\":{},\"dirty\":{},\"subject\":{},\
          \"machine\":{{\"name\":{},\"os\":{},\"arch\":{},\"cpu\":{},\"cores\":{}}},\
-         \"rustc\":{},\"threads\":{},\"counters\":{},\"inputs\":[{}],\"results\":[\n{}\n]}}\n",
+         \"rustc\":{},\"threads\":{},\"counters\":{},\"release\":{},\"inputs\":[{}],\"results\":[\n{}\n]}}\n",
         json::string(&kind),
         json::string(profile.name),
         timestamp,
@@ -709,6 +801,11 @@ fn main() {
         json::string(&command_output("rustc", &["--version"]).unwrap_or_default()),
         threads,
         counters().is_some(),
+        if profile.reference && release::AVAILABLE {
+            json::string(&release::version())
+        } else {
+            "null".to_string()
+        },
         input_list.join(","),
         results.join(",\n")
     );

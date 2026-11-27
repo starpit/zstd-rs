@@ -6,7 +6,8 @@
 #
 # Every commit is checked out in a scratch worktree and measured with the harness of the current
 # checkout (ruzstd/benches/suite.rs), so all commits are measured the same way. Commits without
-# compress_to_vec_parallel are built with --cfg ruzstd_no_parallel. Commits whose results already
+# compress_to_vec_parallel are built with --cfg ruzstd_no_parallel. The release of ruzstd isn't
+# measured (--cfg ruzstd_no_release), old manifests don't have it. Commits whose results already
 # exist are skipped, so the script can be stopped and started again.
 #
 # Environment: RUZSTD_BENCH_MACHINE, RUZSTD_BENCH_DIR and RUZSTD_BENCH_THREADS are passed on to the
@@ -56,10 +57,10 @@ for commit in $commits; do
     fi
 
     if grep -rq "pub fn compress_to_vec_parallel" "$worktree/ruzstd/src"; then
-        flags=""
+        flags="--cfg ruzstd_no_release"
         target="$scratch/target-parallel"
     else
-        flags="--cfg ruzstd_no_parallel"
+        flags="--cfg ruzstd_no_release --cfg ruzstd_no_parallel"
         target="$scratch/target-no-parallel"
     fi
 
