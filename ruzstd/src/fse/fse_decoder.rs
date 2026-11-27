@@ -78,9 +78,6 @@ pub struct FSETable {
     /// If a symbol probability is set to `-1`, it means that the probability of a symbol
     /// occurring in the data is less than one.
     pub symbol_probabilities: Vec<i32>, //used while building the decode Vector
-    /// The number of times each symbol occurs (The first entry being 0x0, the second being 0x1) and so on
-    /// up until the highest possible symbol (255).
-    symbol_counter: Vec<u32>,
 }
 
 impl FSETable {
@@ -89,7 +86,6 @@ impl FSETable {
         FSETable {
             max_symbol,
             symbol_probabilities: Vec::with_capacity(256), //will never be more than 256 symbols because u8
-            symbol_counter: Vec::with_capacity(256), //will never be more than 256 symbols because u8
             decode: Vec::new(),                      //depending on acc_log.
             accuracy_log: 0,
         }
@@ -98,7 +94,6 @@ impl FSETable {
     /// Reset `self` and update `self`'s state to mirror the provided table.
     pub fn reinit_from(&mut self, other: &Self) {
         self.reset();
-        self.symbol_counter.extend_from_slice(&other.symbol_counter);
         self.symbol_probabilities
             .extend_from_slice(&other.symbol_probabilities);
         self.decode.extend_from_slice(&other.decode);
@@ -107,7 +102,6 @@ impl FSETable {
 
     /// Empty the table and clear all internal state.
     pub fn reset(&mut self) {
-        self.symbol_counter.clear();
         self.symbol_probabilities.clear();
         self.decode.clear();
         self.accuracy_log = 0;
@@ -207,6 +201,52 @@ impl FSETable {
         }
 
         //then place in a semi-random order all of the other symbols
+        if negative_idx == table_size && table_size <= FAST_SPREAD_MAX_TABLE_SIZE {
+            // Without symbols of probability -1 no position is skipped, so the k-th symbol
+            // written goes to position k * step (like the fast path of FSE_buildDTable): write the
+            // symbols in order, then move them to their positions
+            let mut spread = [0u8; FAST_SPREAD_MAX_TABLE_SIZE];
+            let mut written = 0;
+            for (symbol, &prob) in self.symbol_probabilities.iter().enumerate() {
+                // The probabilities add up to the table size (checked above)
+                let prob = prob.max(0) as usize;
+                spread[written..written + prob].fill(symbol as u8);
+                written += prob;
+            }
+            let mask = table_size - 1;
+            let step = (table_size >> 1) + (table_size >> 3) + 3;
+            let mut position = 0;
+            for &symbol in &spread[..table_size] {
+                self.decode[position & mask].symbol = symbol;
+                position += step;
+            }
+        } else {
+            self.spread_symbols(table_size, negative_idx);
+        }
+
+        // Baselines and num_bits can only be calculated when all symbols have been spread.
+        // Like FSE_buildDTable: the states of a symbol with probability p are numbered p, p+1, ...
+        // in table order. A state numbered n reads acc_log - log2(n) bits on top of its baseline.
+        let mut state_numbers = [0u32; 256];
+        for (state_number, &prob) in state_numbers.iter_mut().zip(&self.symbol_probabilities) {
+            *state_number = prob.max(0) as u32;
+        }
+        let accuracy_log = self.accuracy_log as u32;
+        for entry in &mut self.decode[..negative_idx] {
+            let state_number = &mut state_numbers[entry.symbol as usize];
+            // Entries below negative_idx all belong to symbols with a probability of at least 1
+            let state = *state_number;
+            let num_bits = accuracy_log - state.ilog2();
+            entry.num_bits = num_bits as u8;
+            entry.base_line = (state << num_bits) - table_size as u32;
+            *state_number += 1;
+        }
+        Ok(())
+    }
+
+    /// Places the symbols in the table, below the ones of probability -1 that start at
+    /// `negative_idx`
+    fn spread_symbols(&mut self, table_size: usize, negative_idx: usize) {
         let mut position = 0;
         for idx in 0..self.symbol_probabilities.len() {
             let symbol = idx as u8;
@@ -227,27 +267,6 @@ impl FSETable {
                 }
             }
         }
-
-        // Baselines and num_bits can only be calculated when all symbols have been spread.
-        // Like FSE_buildDTable: the states of a symbol with probability p are numbered p, p+1, ...
-        // in table order. A state numbered n reads acc_log - log2(n) bits on top of its baseline.
-        self.symbol_counter.clear();
-        self.symbol_counter.extend(
-            self.symbol_probabilities
-                .iter()
-                .map(|&prob| prob.max(0) as u32),
-        );
-        let accuracy_log = self.accuracy_log as u32;
-        for entry in &mut self.decode[..negative_idx] {
-            let state_number = &mut self.symbol_counter[entry.symbol as usize];
-            // Entries below negative_idx all belong to symbols with a probability of at least 1
-            let state = *state_number;
-            let num_bits = accuracy_log - state.ilog2();
-            entry.num_bits = num_bits as u8;
-            entry.base_line = (state << num_bits) - table_size as u32;
-            *state_number += 1;
-        }
-        Ok(())
     }
 
     /// Read the accuracy log and the probability table from the source and return the number of bytes
@@ -349,6 +368,10 @@ pub struct Entry {
     /// The byte that should be put in the decode output when encountering this state.
     pub symbol: u8,
 }
+
+/// Tables up to this size (accuracy log 9, the largest for sequences) are spread with the fast
+/// path of [`FSETable::build_decoding_table`]
+const FAST_SPREAD_MAX_TABLE_SIZE: usize = 512;
 
 /// This value is added to the first 4 bits of the stream to determine the
 /// `Accuracy_Log`
@@ -475,4 +498,33 @@ fn probabilities_that_dont_fill_the_table_are_rejected() {
     // A valid table can still be built afterwards
     table.build_from_probabilities(5, &[30, 1, -1]).unwrap();
     assert_eq!(table.decode.len(), 32);
+}
+
+#[test]
+fn fast_spread_matches_classic_spread() {
+    use alloc::vec;
+    let mut rng = 0x9E37_79B9u32;
+    let mut random = move |below: u32| {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng % below.max(1)
+    };
+    for _ in 0..500 {
+        let accuracy_log = 5 + random(5) as u8;
+        let table_size = 1usize << accuracy_log;
+        let symbols = 1 + random(53) as usize;
+        // Random probabilities that add up to the table size, none of them -1
+        let mut probabilities = vec![0i32; symbols];
+        for _ in 0..table_size {
+            probabilities[random(symbols as u32) as usize] += 1;
+        }
+        let mut table = FSETable::new(52);
+        table.build_from_probabilities(accuracy_log, &probabilities).unwrap();
+        let mut classic = table.clone();
+        classic.spread_symbols(table_size, table_size);
+        for (a, b) in table.decode.iter().zip(&classic.decode) {
+            assert_eq!(a.symbol, b.symbol, "{probabilities:?}");
+        }
+    }
 }
