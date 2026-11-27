@@ -640,10 +640,21 @@ pub(crate) unsafe fn wildcopy(dst: *mut u8, src: *const u8, len: usize) {
 #[inline(always)]
 pub(crate) unsafe fn copy_match(out: *mut u8, end: usize, offset: usize, match_length: usize) {
     debug_assert!(offset > 0 && offset <= end);
+    // SAFETY: guaranteed by the caller
+    unsafe { copy_match_to(out.add(end), offset, match_length) }
+}
+
+/// Like [`copy_match`], writes the match to `dst`.
+///
+/// # Safety
+/// `offset` must be at least 1, `dst` must be readable for the `offset` bytes before it and
+/// writable for `match_length + WILDCOPY_OVERLENGTH` bytes.
+#[inline(always)]
+pub(crate) unsafe fn copy_match_to(dst: *mut u8, offset: usize, match_length: usize) {
+    debug_assert!(offset > 0);
     // SAFETY: the caller guarantees the bounds, the comments below that the copies only read
     // what has been written
     unsafe {
-        let dst = out.add(end);
         let src = dst.sub(offset);
         if offset >= WILDCOPY_CHUNK {
             // Each chunk is read from at least a chunk before it, so it is complete

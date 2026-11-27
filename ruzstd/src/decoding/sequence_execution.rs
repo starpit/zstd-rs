@@ -1,4 +1,4 @@
-use super::decode_buffer::{copy_match, wildcopy, DecodeBuffer, WILDCOPY_OVERLENGTH};
+use super::decode_buffer::{copy_match_to, wildcopy, DecodeBuffer, WILDCOPY_OVERLENGTH};
 use crate::blocks::sequence_section::Sequence;
 use crate::decoding::errors::ExecuteSequencesError;
 
@@ -117,21 +117,29 @@ impl
 /// [`DecodeBuffer::start_in_place`]), when there is room for the whole block. Each sequence
 /// is checked once and then copied in chunks that may run past its end, into the room that is
 /// left after the block.
+///
+/// Like libzstd, the state used for every sequence is a few pointers: where the next byte goes,
+/// the limits for the block and the window, and the literals left.
 pub struct InPlaceSequenceExecutor<'a> {
     buffer: &'a mut DecodeBuffer,
+    /// Where the next byte is written
+    op: *mut u8,
+    /// The block must not be decoded past this
+    limit: *const u8,
+    /// Offsets can't reach before this (except into a dictionary)
+    window_start: *const u8,
+    /// The next literal
+    literals_ptr: *const u8,
+    /// The end of the literals, followed by at least [`WILDCOPY_OVERLENGTH`] more bytes
+    literals_end: *const u8,
+    /// The most recent offsets, written back by `finish`
+    rep: [u32; 3],
+    offset_hist: &'a mut [u32; 3],
+    // Only needed for errors and the end of the block
     out: *mut u8,
-    /// End of the decoded data in `out`
-    end: usize,
-    /// Where the window starts in `out`, offsets can't reach before it (except into a dictionary)
-    window_start: usize,
-    /// Where the block started in `out`
     block_start: usize,
     max_block_decoded_len: usize,
-    /// The literals of the block, followed by at least [`WILDCOPY_OVERLENGTH`] more bytes
     literals: &'a [u8],
-    literals_len: usize,
-    literals_copied: usize,
-    offset_hist: &'a mut [u32; 3],
 }
 
 impl<'a> InPlaceSequenceExecutor<'a> {
@@ -148,18 +156,24 @@ impl<'a> InPlaceSequenceExecutor<'a> {
     ) -> Option<Self> {
         assert!(literals_len + WILDCOPY_OVERLENGTH <= literals.len());
         let (out, end, window_start) = buffer.in_place_room(max_block_decoded_len)?;
-        Some(InPlaceSequenceExecutor {
-            buffer,
-            out,
-            end,
-            window_start,
-            block_start: end,
-            max_block_decoded_len,
-            literals,
-            literals_len,
-            literals_copied: 0,
-            offset_hist,
-        })
+        // SAFETY: the output has room for the block and WILDCOPY_OVERLENGTH more bytes after
+        // `end`, the window starts before `end`, and the literals are within `literals`
+        unsafe {
+            Some(InPlaceSequenceExecutor {
+                buffer,
+                op: out.add(end),
+                limit: out.add(end + max_block_decoded_len),
+                window_start: out.add(window_start),
+                literals_ptr: literals.as_ptr(),
+                literals_end: literals.as_ptr().add(literals_len),
+                rep: *offset_hist,
+                offset_hist,
+                out,
+                block_start: end,
+                max_block_decoded_len,
+                literals: &literals[..literals_len],
+            })
+        }
     }
 
     /// Copy the literals of `seq` and then its match to the end of the output.
@@ -168,47 +182,61 @@ impl<'a> InPlaceSequenceExecutor<'a> {
         let ll = seq.ll as usize;
         let ml = seq.ml as usize;
         // Checked in the same order as SequenceExecutor, to fail with the same errors
-        let decoded = self.end - self.block_start + ll + ml;
-        if decoded > self.max_block_decoded_len {
-            return Err(ExecuteSequencesError::TooManyBytesGenerated {
-                max: self.max_block_decoded_len,
-                decoded,
-            });
+        if ll + ml > self.limit as usize - self.op as usize {
+            return Err(self.too_many_bytes(ll + ml));
         }
-        let literals_end = self.literals_copied + ll;
-        if literals_end > self.literals_len {
-            return Err(ExecuteSequencesError::NotEnoughBytesForSequence {
-                wanted: literals_end,
-                have: self.literals_len,
-            });
+        if ll > self.literals_end as usize - self.literals_ptr as usize {
+            return Err(self.not_enough_literals(ll));
         }
         // SAFETY: the literals are read within `literals`, which has WILDCOPY_OVERLENGTH bytes
-        // after the ones copied (checked above and in new). They are written within the room for
-        // the block and WILDCOPY_OVERLENGTH more bytes (new checked there is room for that and
-        // the block doesn't grow larger, checked above).
+        // after their end (checked in new), at most `ll` before it (checked above). They are
+        // written within the room for the block and WILDCOPY_OVERLENGTH more bytes (new checked
+        // there is room for that and the block doesn't grow past the limit, checked above).
         unsafe {
-            wildcopy(
-                self.out.add(self.end),
-                self.literals.as_ptr().add(self.literals_copied),
-                ll,
-            );
+            wildcopy(self.op, self.literals_ptr, ll);
+            self.op = self.op.add(ll);
+            self.literals_ptr = self.literals_ptr.add(ll);
         }
-        self.end += ll;
-        self.literals_copied = literals_end;
 
-        let offset = do_offset_history(seq.of, seq.ll, self.offset_hist) as usize;
+        let offset = do_offset_history(seq.of, seq.ll, &mut self.rep) as usize;
         if offset == 0 {
             return Err(ExecuteSequencesError::ZeroOffset);
         }
-        if offset <= self.end - self.window_start {
-            // SAFETY: the match is copied from within the window, everything up to the end
-            // of the output has been written. The bytes written are within the room for the block
-            // and WILDCOPY_OVERLENGTH more bytes (as for the literals).
-            unsafe { copy_match(self.out, self.end, offset, ml) };
-            self.end += ml;
+        if offset <= self.op as usize - self.window_start as usize {
+            // SAFETY: the match is copied from within the window, everything up to `op` has been
+            // written. The bytes written are within the room for the block and
+            // WILDCOPY_OVERLENGTH more bytes (as for the literals).
+            unsafe {
+                copy_match_to(self.op, offset, ml);
+                self.op = self.op.add(ml);
+            }
             Ok(())
         } else {
             self.repeat_from_dict(offset, ml)
+        }
+    }
+
+    /// How much of the output has been decoded
+    fn end(&self) -> usize {
+        self.op as usize - self.out as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_many_bytes(&self, amount: usize) -> ExecuteSequencesError {
+        ExecuteSequencesError::TooManyBytesGenerated {
+            max: self.max_block_decoded_len,
+            decoded: self.end() - self.block_start + amount,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_enough_literals(&self, amount: usize) -> ExecuteSequencesError {
+        let copied = self.literals_ptr as usize - self.literals.as_ptr() as usize;
+        ExecuteSequencesError::NotEnoughBytesForSequence {
+            wanted: copied + amount,
+            have: self.literals.len(),
         }
     }
 
@@ -216,30 +244,31 @@ impl<'a> InPlaceSequenceExecutor<'a> {
     #[cold]
     #[inline(never)]
     fn repeat_from_dict(&mut self, offset: usize, ml: usize) -> Result<(), ExecuteSequencesError> {
-        self.sync();
+        // SAFETY: everything up to `end` has been written, within the room for the block
+        unsafe { self.buffer.set_in_place_end(self.end()) };
         self.buffer.repeat(offset, ml)?;
         // The block stays within the room, so the output wasn't moved, but take the pointer anew
-        let (out, end, _) = self
+        let (out, end, window_start) = self
             .buffer
             .in_place_room(0)
             .expect("still decoding in place");
-        self.out = out;
-        self.end = end;
+        // SAFETY: `end` is the length of the output and the window starts before it
+        unsafe {
+            self.out = out;
+            self.op = out.add(end);
+            self.window_start = out.add(window_start);
+        }
         Ok(())
     }
 
-    /// Makes the output as long as what has been decoded
-    #[inline(always)]
-    fn sync(&mut self) {
-        // SAFETY: everything up to `end` has been written, within the room for the block
-        unsafe { self.buffer.set_in_place_end(self.end) };
-    }
-
     /// Copy the literals left over after the last sequence.
-    pub fn finish(mut self) -> Result<(), ExecuteSequencesError> {
-        self.sync();
-        let rest = &self.literals[self.literals_copied..self.literals_len];
-        let decoded = self.end - self.block_start + rest.len();
+    pub fn finish(self) -> Result<(), ExecuteSequencesError> {
+        // SAFETY: everything up to `end` has been written, within the room for the block
+        unsafe { self.buffer.set_in_place_end(self.end()) };
+        *self.offset_hist = self.rep;
+        let copied = self.literals_ptr as usize - self.literals.as_ptr() as usize;
+        let rest = &self.literals[copied..];
+        let decoded = self.end() - self.block_start + rest.len();
         if decoded > self.max_block_decoded_len {
             return Err(ExecuteSequencesError::TooManyBytesGenerated {
                 max: self.max_block_decoded_len,
@@ -282,8 +311,11 @@ pub(crate) fn do_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [
     // A repeat offset. Without literals, the repeat offsets are shifted by one: 1 means the
     // second most recent offset, 2 the third and 3 the most recent minus one.
     let idx = (offset_value - 1 + u32::from(lit_len == 0)) as usize;
+    // Constant indices, so the history can stay in registers
     let actual_offset = match idx {
-        0..=2 => scratch[idx],
+        0 => scratch[0],
+        1 => scratch[1],
+        2 => scratch[2],
         // A malformed dictionary can seed scratch[0] with 0; saturate so this
         // resolves to 0 (rejected upstream as ZeroOffset) instead of
         // underflowing. See #115.

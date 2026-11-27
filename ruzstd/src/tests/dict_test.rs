@@ -260,3 +260,36 @@ fn test_dict_decoding() {
 
     assert!(failed.is_empty());
 }
+
+#[test]
+fn test_dict_decoding_in_place() {
+    // decode_all_to_vec decodes in place, where matches into the dictionary take a path of
+    // their own
+    extern crate std;
+    use crate::decoding::FrameDecoder;
+    use alloc::vec::Vec;
+    use std::fs;
+
+    let dict = fs::read("./dict_tests/dictionary").unwrap();
+    let dict = crate::decoding::dictionary::Dictionary::decode_dict(&dict).unwrap();
+    let mut frame_dec = FrameDecoder::new();
+    frame_dec.add_dict(dict).unwrap();
+
+    let mut tested = 0;
+    for file in fs::read_dir("./dict_tests/files").unwrap() {
+        let path = file.unwrap().path();
+        let Some(original_path) = path.to_str().unwrap().strip_suffix(".zst") else {
+            continue;
+        };
+        let original = fs::read(original_path).unwrap();
+        let compressed = fs::read(&path).unwrap();
+        // Room for a whole block more, so the sequences are executed in place
+        let mut output = Vec::with_capacity(original.len() + (256 << 10));
+        frame_dec
+            .decode_all_to_vec(&compressed, &mut output)
+            .unwrap();
+        assert!(output == original, "{}", path.display());
+        tested += 1;
+    }
+    assert!(tested > 0);
+}

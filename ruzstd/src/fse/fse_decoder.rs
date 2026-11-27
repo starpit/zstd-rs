@@ -86,7 +86,7 @@ impl FSETable {
         FSETable {
             max_symbol,
             symbol_probabilities: Vec::with_capacity(256), //will never be more than 256 symbols because u8
-            decode: Vec::new(),                      //depending on acc_log.
+            decode: Vec::new(),                            //depending on acc_log.
             accuracy_log: 0,
         }
     }
@@ -520,7 +520,9 @@ fn fast_spread_matches_classic_spread() {
             probabilities[random(symbols as u32) as usize] += 1;
         }
         let mut table = FSETable::new(52);
-        table.build_from_probabilities(accuracy_log, &probabilities).unwrap();
+        table
+            .build_from_probabilities(accuracy_log, &probabilities)
+            .unwrap();
         let mut classic = table.clone();
         classic.spread_symbols(table_size, table_size);
         for (a, b) in table.decode.iter().zip(&classic.decode) {
