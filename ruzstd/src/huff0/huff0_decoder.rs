@@ -649,10 +649,10 @@ impl HuffmanTable {
                 let base_idx = self.rank_indexes[bits_for_symbol as usize];
                 let len = 1 << (max_bits - bits_for_symbol);
                 self.rank_indexes[bits_for_symbol as usize] += len;
-                for idx in 0..len {
-                    self.decode[base_idx + idx].symbol = symbol as u8;
-                    self.decode[base_idx + idx].num_bits = bits_for_symbol;
-                }
+                self.decode[base_idx..base_idx + len].fill(Entry {
+                    num_bits: bits_for_symbol,
+                    symbol: symbol as u8,
+                });
             }
         }
 
