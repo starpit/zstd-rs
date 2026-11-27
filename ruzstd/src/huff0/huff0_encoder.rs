@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 use crate::{
     bit_io::BitWriter,
@@ -89,9 +88,9 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         writer: &mut BitWriter<VV>,
         data: &[u8],
     ) {
-        // A full size table avoids bounds checks when looking up the codes
-        let mut codes = [(0u32, 0u8); 256];
-        codes[..table.codes.len()].copy_from_slice(&table.codes);
+        // A local copy of the full size table avoids bounds checks, and reloading
+        // codes after each write
+        let codes = table.codes;
         debug_assert!(codes.iter().all(|&(_, num_bits)| num_bits <= 16));
 
         // Codes are at most 16 bits long, so 4 of them can be written at once.
@@ -122,23 +121,21 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         }
     }
 
-    pub(super) fn weights(&self) -> Vec<u8> {
-        let max = self.table.codes.iter().map(|(_, nb)| nb).max().unwrap();
-        let weights = self
-            .table
-            .codes
-            .iter()
-            .copied()
-            .map(|(_, nb)| if nb == 0 { 0 } else { max - nb + 1 })
-            .collect::<Vec<u8>>();
-
-        weights
+    /// The weight of each symbol up to the last one with a code
+    pub(super) fn weights(&self) -> ([u8; 256], usize) {
+        let codes = &self.table.codes[..self.table.num_symbols];
+        let max = codes.iter().map(|&(_, nb)| nb).max().unwrap();
+        let mut weights = [0u8; 256];
+        for (weight, &(_, nb)) in weights.iter_mut().zip(codes) {
+            *weight = if nb == 0 { 0 } else { max - nb + 1 };
+        }
+        (weights, codes.len())
     }
 
     fn write_table(&mut self) {
         // TODO strategy for determining this?
-        let weights = self.weights();
-        let weights = &weights[..weights.len() - 1]; // dont encode last weight
+        let (weights, num_weights) = self.weights();
+        let weights = &weights[..num_weights - 1]; // dont encode last weight
         if weights.len() > 16 {
             let size_idx = self.writer.index();
             self.writer.write_bits(0u8, 8);
@@ -174,7 +171,9 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
 
 pub struct HuffmanTable {
     /// Index is the symbol, values are the bitstring in the lower bits of the u32 and the amount of bits in the u8
-    codes: Vec<(u32, u8)>,
+    codes: [(u32, u8); 256],
+    /// Symbols from here on have no code
+    num_symbols: usize,
 }
 
 impl HuffmanTable {
@@ -189,80 +188,67 @@ impl HuffmanTable {
     pub fn build_from_counts(counts: &[usize]) -> Self {
         assert!(counts.len() <= 256);
         let lengths = code_lengths(counts, MAX_CODE_LEN);
-        let max_len = lengths.iter().copied().max().unwrap();
+        let max_len = *lengths.iter().max().unwrap() as usize;
         // A code of length `len` corresponds to weight `max_len + 1 - len`, unused symbols have weight 0
-        let weights: Vec<usize> = lengths
-            .iter()
-            .map(|&len| if len == 0 { 0 } else { max_len + 1 - len })
-            .collect();
-        Self::build_from_weights(&weights)
+        let mut weights = [0usize; 256];
+        for (weight, &len) in weights.iter_mut().zip(&lengths[..counts.len()]) {
+            if len > 0 {
+                *weight = max_len + 1 - len as usize;
+            }
+        }
+        Self::build_from_weights(&weights[..counts.len()])
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {
-        let mut sorted = Vec::with_capacity(weights.len());
-        struct SortEntry {
-            symbol: u8,
-            weight: usize,
-        }
-
-        // TODO this doesn't need to be a temporary Vec, it could be done in a [_; 264]
-        // only non-zero weights are interesting here
-        for (symbol, weight) in weights.iter().copied().enumerate() {
-            if weight > 0 {
-                sorted.push(SortEntry {
-                    symbol: symbol as u8,
-                    weight,
-                });
-            }
-        }
-        // We process symbols ordered by weight and then ordered by symbol
-        sorted.sort_by(|left, right| match left.weight.cmp(&right.weight) {
-            Ordering::Equal => left.symbol.cmp(&right.symbol),
-            other => other,
-        });
-
-        // Prepare huffman table with placeholders
+        assert!(weights.len() <= 256);
         let mut table = HuffmanTable {
-            codes: Vec::with_capacity(weights.len()),
+            codes: [(0, 0); 256],
+            num_symbols: weights.len(),
         };
-        for _ in 0..weights.len() {
-            table.codes.push((0, 0));
-        }
 
         // Determine the number of bits needed for codes with the lowest weight
-        let weight_sum = sorted.iter().map(|e| 1 << (e.weight - 1)).sum::<usize>();
+        let weight_sum = weights
+            .iter()
+            .filter(|&&weight| weight > 0)
+            .map(|&weight| 1 << (weight - 1))
+            .sum::<usize>();
         if !weight_sum.is_power_of_two() {
             panic!("This is an internal error");
         }
         let max_num_bits = highest_bit_set(weight_sum) - 1; // this is a log_2 of a clean power of two
+        let max_weight = weights.iter().copied().max().unwrap_or(0);
 
-        // Starting at the symbols with the lowest weight we update the placeholders in the table
+        // Symbols are processed ordered by weight and then by symbol, starting at the lowest weight
         let mut current_code = 0;
         let mut current_weight = 0;
-        let mut current_num_bits = 0;
-        for entry in sorted.iter() {
-            // If the entry isn't the same weight as the last one we need to change a few things
-            if current_weight != entry.weight {
-                // The code shifts by the difference of the weights to allow for enough unique values
-                current_code >>= entry.weight - current_weight;
+        for weight in 1..=max_weight {
+            for (symbol, _) in weights.iter().enumerate().filter(|(_, &w)| w == weight) {
+                // If the entry isn't the same weight as the last one we need to change a few things
+                if current_weight != weight {
+                    // The code shifts by the difference of the weights to allow for enough unique values
+                    current_code >>= weight - current_weight;
+                    // Run the next update when the weight changes again
+                    current_weight = weight;
+                }
                 // Encoding a symbol of this weight will take less bits than the previous weight
-                current_num_bits = max_num_bits - entry.weight + 1;
-                // Run the next update when the weight changes again
-                current_weight = entry.weight;
+                let num_bits = max_num_bits - weight + 1;
+                table.codes[symbol] = (current_code as u32, num_bits as u8);
+                current_code += 1;
             }
-            table.codes[entry.symbol as usize] = (current_code as u32, current_num_bits as u8);
-            current_code += 1;
         }
 
         table
     }
 
     pub fn can_encode(&self, other: &Self) -> Option<usize> {
-        if other.codes.len() > self.codes.len() {
+        if other.num_symbols > self.num_symbols {
             return None;
         }
         let mut sum = 0;
-        for ((_, other_num_bits), (_, self_num_bits)) in other.codes.iter().zip(self.codes.iter()) {
+        for ((_, other_num_bits), (_, self_num_bits)) in other.codes[..other.num_symbols]
+            .iter()
+            .zip(self.codes.iter())
+        {
             if *other_num_bits != 0 && *self_num_bits == 0 {
                 return None;
             }
@@ -326,19 +312,31 @@ const MAX_CODE_LEN: usize = 11;
 /// where no code is longer than `max_len`. Symbols that don't occur get length 0.
 ///
 /// The resulting code is complete (`sum(2^-len) == 1`), which the format requires.
-fn code_lengths(counts: &[usize], max_len: usize) -> Vec<usize> {
+fn code_lengths(counts: &[usize], max_len: usize) -> [u8; 256] {
+    assert!(counts.len() <= 256);
     // Symbols that occur, the least frequent first. Ties are broken by symbol to keep this deterministic.
-    let mut symbols: Vec<usize> = (0..counts.len()).filter(|&s| counts[s] > 0).collect();
-    symbols.sort_by_key(|&s| (counts[s], s));
-    let n = symbols.len();
+    let mut symbols = [0u8; 256];
+    let mut n = 0;
+    for (symbol, &count) in counts.iter().enumerate() {
+        if count > 0 {
+            symbols[n] = symbol as u8;
+            n += 1;
+        }
+    }
+    let symbols = &mut symbols[..n];
+    // The keys are unique, so an unstable sort (which doesn't allocate) gives the same order
+    symbols.sort_unstable_by_key(|&s| (counts[s as usize], s));
     assert!(n >= 2, "a huffman code needs at least two symbols");
     assert!(n <= 1 << max_len);
 
     // Build the Huffman tree. Nodes 0..n are the leaves in the order of `symbols`, the inner nodes
     // are created in order of non-decreasing weight. So the lightest node not used yet is always
     // either the next leaf or the next inner node.
-    let mut weight: Vec<usize> = symbols.iter().map(|&s| counts[s]).collect();
-    let mut parent = alloc::vec![0; 2 * n - 1];
+    let mut weight = [0usize; 511];
+    for (weight, &symbol) in weight.iter_mut().zip(symbols.iter()) {
+        *weight = counts[symbol as usize];
+    }
+    let mut parent = [0u16; 511];
     let mut next_leaf = 0;
     let mut next_inner = n;
     for node in n..2 * n - 1 {
@@ -353,25 +351,29 @@ fn code_lengths(counts: &[usize], max_len: usize) -> Vec<usize> {
                 next_inner += 1;
                 next_inner - 1
             };
-            parent[child] = node;
+            parent[child] = node as u16;
             node_weight += weight[child];
         }
-        weight.push(node_weight);
+        weight[node] = node_weight;
     }
 
     // The root is the last node and parents come after their children,
     // so going backwards visits every parent before its children.
     let root = 2 * n - 2;
-    let mut depth = alloc::vec![0; 2 * n - 1];
+    let mut depth = [0usize; 511];
     for node in (0..root).rev() {
-        depth[node] = depth[parent[node]] + 1;
+        depth[node] = depth[parent[node] as usize] + 1;
     }
 
     // Codes that are too long are cut to max_len, which oversubscribes the code.
     // `kraft_sum` measures that: it is exactly `1 << max_len` for a complete code.
     let kraft = |len: usize| 1usize << (max_len - len);
     let target = 1usize << max_len;
-    let mut lens: Vec<usize> = depth[..n].iter().map(|&d| d.min(max_len)).collect();
+    let mut lens = [0usize; 256];
+    let lens = &mut lens[..n];
+    for (len, &d) in lens.iter_mut().zip(&depth[..n]) {
+        *len = d.min(max_len);
+    }
     let mut kraft_sum: usize = lens.iter().map(|&len| kraft(len)).sum();
     // Make the longest codes that can still grow one longer, they cost the least bits.
     // Among those the least frequent symbol is picked.
@@ -395,15 +397,15 @@ fn code_lengths(counts: &[usize], max_len: usize) -> Vec<usize> {
         lens[idx] -= 1;
     }
 
-    let mut lengths = alloc::vec![0; counts.len()];
-    for (&symbol, &len) in symbols.iter().zip(&lens) {
-        lengths[symbol] = len;
+    let mut lengths = [0u8; 256];
+    for (&symbol, &len) in symbols.iter().zip(lens.iter()) {
+        lengths[symbol as usize] = len as u8;
     }
     debug_assert_eq!(
         lengths
             .iter()
             .filter(|&&len| len > 0)
-            .map(|&len| 1usize << (max_len - len))
+            .map(|&len| 1usize << (max_len - len as usize))
             .sum::<usize>(),
         1 << max_len,
         "incomplete huffman code"
@@ -421,6 +423,7 @@ fn code_lengths_are_limited_and_complete() {
     for max_len in 6..=MAX_CODE_LEN {
         for num_symbols in 2..counts.len() {
             let lengths = code_lengths(&counts[..num_symbols], max_len);
+            let lengths: Vec<usize> = lengths[..num_symbols].iter().map(|&l| l as usize).collect();
             assert!(lengths.iter().all(|&len| len >= 1 && len <= max_len));
             let kraft: usize = lengths.iter().map(|&len| 1 << (max_len - len)).sum();
             assert_eq!(kraft, 1 << max_len);
@@ -430,8 +433,8 @@ fn code_lengths_are_limited_and_complete() {
     }
 
     // Without the need to limit, the lengths are those of a regular Huffman code
-    assert_eq!(code_lengths(&[1, 1, 2, 4], 11), alloc::vec![3, 3, 2, 1]);
-    assert_eq!(code_lengths(&[5, 0, 5], 11), alloc::vec![1, 0, 1]);
+    assert_eq!(code_lengths(&[1, 1, 2, 4], 11)[..4], [3, 3, 2, 1]);
+    assert_eq!(code_lengths(&[5, 0, 5], 11)[..3], [1, 0, 1]);
 }
 
 #[test]
