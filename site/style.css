@@ -108,7 +108,7 @@ th:first-child, td:first-child { text-align: left; }
 th { color: var(--text-secondary); font-weight: 500; }
 
 svg text { fill: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
-svg .value-label { fill: var(--text-primary); }
+svg .value-label { fill: var(--text-primary); font-size: 11px; }
 svg .gridline { stroke: var(--grid); stroke-width: 1; }
 svg .axis { stroke: var(--axis); stroke-width: 1; }
 svg .crosshair { stroke: var(--axis); stroke-width: 1; }

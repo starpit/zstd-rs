@@ -111,7 +111,7 @@ function header(figure, title, subtitle) {
 // ---------- charts ----------
 
 /** Grouped columns: one group per category, one column per series. Values may be null. */
-function columnChart(figure, { title, subtitle, categories, series, format, unit }) {
+function columnChart(figure, { title, subtitle, categories, series, format, unit, width = 400 }) {
   header(figure, title, subtitle);
   const all = series.flatMap((s) => s.values).filter((v) => v !== null);
   if (all.length === 0) {
@@ -119,7 +119,7 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
     return;
   }
   figure.append(legend(series, "bar"));
-  const W = 520, H = 250, left = 52, right = 8, top = 22, bottom = 30;
+  const W = width, H = 250, left = 48, right = 8, top = 22, bottom = 30;
   const plotW = W - left - right, plotH = H - top - bottom;
   const ticks = niceTicks(Math.max(...all) * 1.1);
   const max = ticks[ticks.length - 1];
@@ -130,7 +130,7 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
     root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, tickFormat(v)));
   });
   const groupW = plotW / categories.length;
-  const barW = Math.min(24, (groupW - 20) / series.length - 2);
+  const barW = Math.min(width > 600 ? 40 : 30, (groupW - 16) / series.length - 2);
   categories.forEach((category, c) => {
     const groupX = left + c * groupW + (groupW - series.length * (barW + 2) + 2) / 2;
     root.append(svg("text", { x: left + c * groupW + groupW / 2, y: H - 10, "text-anchor": "middle" }, category));
@@ -145,7 +145,11 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
       const path = `M${x},${y(0)} V${yTop + r} Q${x},${yTop} ${x + r},${yTop} H${x + barW - r} Q${x + barW},${yTop} ${x + barW},${yTop + r} V${y(0)} Z`;
       const bar = svg("path", { d: path, class: "bar", fill: s.color });
       root.append(bar);
-      root.append(svg("text", { class: "value-label", x: x + barW / 2, y: yTop - 5, "text-anchor": "middle" }, format(v)));
+      // Direct labels only where they fit over their column; the tooltip and the table have them all
+      const label = format(v);
+      if (label.length * 6.4 <= barW + 4) {
+        root.append(svg("text", { class: "value-label", x: x + barW / 2, y: yTop - 5, "text-anchor": "middle" }, label));
+      }
       const hit = svg("rect", { class: "hit", x: x - 1, y: top, width: barW + 2, height: plotH, tabindex: 0 });
       const show = (event) => {
         bar.classList.add("active");
@@ -401,6 +405,7 @@ function renderLatest() {
       metricValue(run, find(run, { input, implementation: impl, operation: "decompress", frame }), "mb_per_s_median"))),
     format: (v) => fmt(v, 0),
     unit: "MB/s",
+    width: 1100,
   });
 }
 
@@ -409,8 +414,17 @@ function stackSeries(pick) {
   return stack.map((run) => (run ? pick(run) : null));
 }
 
+/** The chosen input if the commit stack was measured on it, else the first one it was measured on */
+function stackInput() {
+  const runs = (machine() ? machine().stack : []).filter(Boolean);
+  const has = (name) => runs.some((r) => r.inputs.some((i) => i.name === name));
+  if (has(state.input) || runs.length === 0) return state.input;
+  return ["decodecorpus", ...runs[0].inputs.map((i) => i.name)].find(has);
+}
+
 function renderStack() {
-  const input = state.input;
+  const input = stackInput();
+  const note = input === state.input ? "" : ` (the commit stack was not measured on ${state.input})`;
   const metric = state.metric;
   const info = METRICS[metric];
   const anyCounters = (machine() ? machine().stack : []).some((r) => r && r.counters);
@@ -424,7 +438,7 @@ function renderStack() {
   const unit = metric === "ratio" ? "%" : info.short;
   lineChart(document.getElementById("chart-stack-compress"), {
     title: `Compression: ${info.label}`,
-    subtitle: `${input}, one thread, ${info.higherIsBetter ? "higher" : "lower"} is better; gaps are levels that didn't exist yet`,
+    subtitle: `${input}${note}, one thread, ${info.higherIsBetter ? "higher" : "lower"} is better; gaps are levels that didn't exist yet`,
     series: LEVELS.map((level, i) => ({
       name: level,
       color: SERIES[i],
@@ -438,7 +452,7 @@ function renderStack() {
   const frames = [["zstd-1", "zstd -1 frames"], ["zstd-3", "zstd -3 frames"], ["ruzstd-Default", "ruzstd Default frames"]];
   lineChart(document.getElementById("chart-stack-decode"), {
     title: `Decompression: ${decodeInfo.label}`,
-    subtitle: `${input}, ${decodeInfo.higherIsBetter ? "higher" : "lower"} is better`,
+    subtitle: `${input}${note}, ${decodeInfo.higherIsBetter ? "higher" : "lower"} is better`,
     series: frames.map(([frame, name], i) => ({
       name,
       color: SERIES[i],
@@ -453,7 +467,7 @@ function renderStack() {
 function renderCommits() {
   const list = document.getElementById("commits");
   list.replaceChildren();
-  const input = state.input;
+  const input = stackInput();
   const stack = machine() ? machine().stack : [];
   // The deltas follow the metric chosen for the commit charts
   const speedMetric = state.metric === "ratio" ? null : state.metric;
@@ -599,7 +613,8 @@ async function main() {
   state.machine = fillSelect(machineSelect, machines, machines[0]);
   const refreshInputs = () => {
     const names = inputsOf(machine());
-    state.input = fillSelect(inputSelect, names, state.input ?? (names.includes("decodecorpus") ? "decodecorpus" : names[0]));
+    const preferred = ["silesia (all files)", "decodecorpus"].find((n) => names.includes(n)) ?? names[0];
+    state.input = fillSelect(inputSelect, names, state.input ?? preferred);
   };
   refreshInputs();
   machineSelect.addEventListener("change", () => { state.machine = machineSelect.value; refreshInputs(); render(); });

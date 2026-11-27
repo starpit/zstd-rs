@@ -60,6 +60,42 @@ def compact(result_file):
     return {**meta, "results": results}
 
 
+def add_corpus_total(run, prefix, name):
+    """Adds an input that combines all inputs starting with `prefix` (like the files of a corpus)"""
+    parts = [i for i in run["inputs"] if i["name"].startswith(prefix)]
+    if len(parts) < 2:
+        return
+    sizes = {i["name"]: i["bytes"] for i in parts}
+    total = sum(sizes.values())
+    groups = {}
+    for r in run["results"]:
+        if r["input"] in sizes:
+            key = (r["implementation"], r["operation"], r["level"], r["threads"], r.get("frame"))
+            groups.setdefault(key, []).append(r)
+    for (implementation, operation, level, threads, frame), results in groups.items():
+        entry = {"input": name, "implementation": implementation, "operation": operation,
+                 "level": level, "threads": threads}
+        if frame is not None:
+            entry["frame"] = frame
+        if len(results) != len(parts) or any(r["status"] != "ok" for r in results):
+            entry["status"] = "incomplete"
+            run["results"].append(entry)
+            continue
+        entry["status"] = "ok"
+        if operation == "compress":
+            entry["compressed_bytes"] = sum(r["compressed_bytes"] for r in results)
+        # Total bytes over total time; counters weighted by size
+        for key in ("mb_per_s_median", "mb_per_s_best"):
+            seconds = sum(sizes[r["input"]] / 1e6 / r[key] for r in results)
+            entry[key] = round(total / 1e6 / seconds, 2)
+        for key in ("instructions_per_byte", "cycles_per_byte"):
+            if all(key in r for r in results):
+                entry[key] = round(sum(r[key] * sizes[r["input"]] for r in results) / total, 3)
+        run["results"].append(entry)
+    run["inputs"].append({"name": name, "bytes": total,
+                          "source": f"all {len(parts)} files of {prefix.rstrip('/')} together"})
+
+
 def main():
     base = sys.argv[1] if len(sys.argv) > 1 else "master"
     tip = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
@@ -74,6 +110,7 @@ def main():
         for kind in ("runs", "stack"):
             for f in sorted((machine_dir / kind).glob("*.json")):
                 result = compact(f)
+                add_corpus_total(result, "silesia/", "silesia (all files)")
                 target = SITE / "raw" / machine_dir.name / kind / f.name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(f, target)
