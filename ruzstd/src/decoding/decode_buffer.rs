@@ -568,9 +568,7 @@ impl LinearBuffer {
     #[inline(always)]
     fn extend_from_prefix(&mut self, data: &[u8], len: usize) {
         assert!(len <= data.len());
-        if self.has_room_for_wildcopy(len)
-            && len.next_multiple_of(WILDCOPY_CHUNK).max(WILDCOPY_CHUNK) <= data.len()
-        {
+        if self.has_room_for_wildcopy(len) && wildcopy_len(len) <= data.len() {
             let end = self.data.len();
             // SAFETY: the chunks read from `data` stay within it (checked above), the chunks
             // written stay within the capacity, which has WILDCOPY_OVERLENGTH bytes more than
@@ -622,24 +620,37 @@ const WILDCOPY_CHUNK: usize = 16;
 /// How many bytes [`wildcopy`] and [`copy_match`] may write past the end of what they copy
 pub(crate) const WILDCOPY_OVERLENGTH: usize = 2 * WILDCOPY_CHUNK;
 
-/// Copies `len` bytes from `src` to `dst` in chunks of 16 bytes, so it writes up to
-/// 15 bytes too many (at least one chunk, even if `len` is 0) and reads as many too many.
+/// How many bytes [`wildcopy`] reads and writes to copy `len` bytes: one chunk of 16, then
+/// two at a time. Less than `len + WILDCOPY_OVERLENGTH`.
+#[inline(always)]
+pub(crate) const fn wildcopy_len(len: usize) -> usize {
+    if len <= WILDCOPY_CHUNK {
+        WILDCOPY_CHUNK
+    } else {
+        WILDCOPY_CHUNK + (len - WILDCOPY_CHUNK).next_multiple_of(2 * WILDCOPY_CHUNK)
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst` in chunks of 16 bytes: one chunk, then (like
+/// `ZSTD_wildcopy`) two per step, so longer copies take half the steps. Reads and writes
+/// [`wildcopy_len`] bytes, up to 31 too many (at least one chunk, even if `len` is 0).
 ///
 /// # Safety
-/// `src` must be readable and `dst` writable for `len.next_multiple_of(16).max(16)` bytes, and
-/// if they overlap, `dst` must be at least 16 bytes after `src`, so every chunk is read
-/// before it is overwritten and after the chunks before it have been written.
+/// `src` must be readable and `dst` writable for `wildcopy_len(len)` bytes, and if they
+/// overlap, `dst` must be at least 16 bytes after `src`, so every chunk is read before it is
+/// overwritten and after the chunks before it have been written.
 #[inline(always)]
 pub(crate) unsafe fn wildcopy(dst: *mut u8, src: *const u8, len: usize) {
-    let mut copied = 0;
-    loop {
-        // SAFETY: within the bounds the caller guarantees, the chunk doesn't overlap itself
-        unsafe {
+    // SAFETY: within the bounds the caller guarantees, a chunk doesn't overlap itself, and
+    // the chunks are copied in order
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, WILDCOPY_CHUNK);
+        let mut copied = WILDCOPY_CHUNK;
+        while copied < len {
             core::ptr::copy_nonoverlapping(src.add(copied), dst.add(copied), WILDCOPY_CHUNK);
-        }
-        copied += WILDCOPY_CHUNK;
-        if copied >= len {
-            break;
+            let next = copied + WILDCOPY_CHUNK;
+            core::ptr::copy_nonoverlapping(src.add(next), dst.add(next), WILDCOPY_CHUNK);
+            copied += 2 * WILDCOPY_CHUNK;
         }
     }
 }
