@@ -179,14 +179,9 @@ pub struct HuffmanTable {
 
 impl HuffmanTable {
     pub fn build_from_data(data: &[u8]) -> Self {
-        let mut counts = [0; 256];
-        let mut max = 0;
-        for x in data {
-            counts[*x as usize] += 1;
-            max = max.max(*x);
-        }
-
-        Self::build_from_counts(&counts[..=max as usize])
+        let counts = count_symbols(data);
+        let max = counts.iter().rposition(|&count| count > 0).unwrap_or(0);
+        Self::build_from_counts(&counts[..=max])
     }
 
     /// Builds a table from how often each symbol occurs (indexed by symbol).
@@ -299,6 +294,29 @@ fn huffman() {
     assert_eq!(table.codes[3], (0, 0));
     assert_eq!(table.codes[4], (0, 4));
     assert_eq!(table.codes[5], (1, 4));
+}
+
+/// Counts how often each byte occurs in `data`.
+///
+/// Four separate tables avoid that incrementing the same counter twice in a row has to wait for
+/// the first increment, which is common in data with few distinct bytes.
+fn count_symbols(data: &[u8]) -> [usize; 256] {
+    let mut counts = [[0u32; 256]; 4];
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        counts[0][chunk[0] as usize] += 1;
+        counts[1][chunk[1] as usize] += 1;
+        counts[2][chunk[2] as usize] += 1;
+        counts[3][chunk[3] as usize] += 1;
+    }
+    for &x in chunks.remainder() {
+        counts[0][x as usize] += 1;
+    }
+    let mut total = [0usize; 256];
+    for (symbol, total) in total.iter_mut().enumerate() {
+        *total = counts.iter().map(|c| c[symbol] as usize).sum();
+    }
+    total
 }
 
 /// The longest code the format allows
@@ -441,6 +459,16 @@ fn counts() {
     assert!(table[0].1 >= table[2].1);
     assert!(table[2].1 >= table[12].1);
     assert!(table[12].1 >= table[4].1);
+}
+
+#[test]
+fn count_symbols_counts() {
+    let data: Vec<u8> = (0..1003u32).map(|x| (x * x % 7) as u8).collect();
+    let mut expected = [0usize; 256];
+    for &x in &data {
+        expected[x as usize] += 1;
+    }
+    assert_eq!(count_symbols(&data), expected);
 }
 
 #[test]
