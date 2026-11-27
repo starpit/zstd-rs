@@ -107,7 +107,7 @@ impl FrameDecoderState {
         let (frame, header_size) = frame::read_frame_header(source)?;
         let window_size = frame.window_size()?;
         Self::check_window_size(window_size, max_window_size)?;
-        Ok(FrameDecoderState {
+        let mut state = FrameDecoderState {
             frame_header: frame,
             frame_finished: false,
             block_counter: 0,
@@ -115,7 +115,9 @@ impl FrameDecoderState {
             bytes_read_counter: u64::from(header_size),
             check_sum: None,
             using_dict: None,
-        })
+        };
+        state.hash_if_checksummed();
+        Ok(state)
     }
 
     fn reset(&mut self, source: impl Read, max_window_size: u64) -> Result<(), FrameDecoderError> {
@@ -130,7 +132,17 @@ impl FrameDecoderState {
         self.bytes_read_counter = u64::from(header_size);
         self.check_sum = None;
         self.using_dict = None;
+        self.hash_if_checksummed();
         Ok(())
+    }
+
+    /// The decoded data only needs to be hashed if the frame has a checksum
+    fn hash_if_checksummed(&mut self) {
+        #[cfg(feature = "hash")]
+        {
+            self.decoder_scratch.buffer.hashing =
+                self.frame_header.descriptor.content_checksum_flag();
+        }
     }
 
     /// Reject a frame whose declared window exceeds the limit, before allocation.
@@ -259,11 +271,16 @@ impl FrameDecoder {
 
     /// Returns the checksum that was calculated while decoding.
     /// Only a sensible value after all decoded bytes have been collected/read from the FrameDecoder
+    ///
+    /// `None` for frames without a checksum: their data is not hashed.
     #[cfg(feature = "hash")]
     pub fn get_calculated_checksum(&self) -> Option<u32> {
         use core::hash::Hasher;
 
         let state = self.state.as_ref()?;
+        if !state.frame_header.descriptor.content_checksum_flag() {
+            return None;
+        }
         let cksum_64bit = state.decoder_scratch.buffer.hash.finish();
         //truncate to lower 32bit because reasons...
         Some(cksum_64bit as u32)

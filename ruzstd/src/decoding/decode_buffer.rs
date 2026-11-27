@@ -14,6 +14,9 @@ pub struct DecodeBuffer {
     total_output_counter: u64,
     #[cfg(feature = "hash")]
     pub hash: twox_hash::XxHash64,
+    /// Whether the decoded data is hashed (only needed for frames with a checksum)
+    #[cfg(feature = "hash")]
+    pub hashing: bool,
 }
 
 impl Read for DecodeBuffer {
@@ -40,6 +43,8 @@ impl DecodeBuffer {
             total_output_counter: 0,
             #[cfg(feature = "hash")]
             hash: twox_hash::XxHash64::with_seed(0),
+            #[cfg(feature = "hash")]
+            hashing: true,
         }
     }
 
@@ -238,8 +243,10 @@ impl DecodeBuffer {
         let (slice1, slice2) = self.buffer.as_slices();
         #[cfg(feature = "hash")]
         {
-            self.hash.write(slice1);
-            self.hash.write(slice2);
+            if self.hashing {
+                self.hash.write(slice1);
+                self.hash.write(slice2);
+            }
         }
 
         let mut vec = Vec::with_capacity(slice1.len() + slice2.len());
@@ -303,7 +310,9 @@ impl DecodeBuffer {
         if n1 != 0 {
             let (written1, res1) = write_bytes(&slice1[..n1]);
             #[cfg(feature = "hash")]
-            self.hash.write(&slice1[..written1]);
+            if self.hashing {
+                self.hash.write(&slice1[..written1]);
+            }
             drain_guard.amount += written1;
 
             // Apparently this is what clippy thinks is the best way of expressing this
@@ -314,7 +323,9 @@ impl DecodeBuffer {
             if written1 == n1 && n2 != 0 {
                 let (written2, res2) = write_bytes(&slice2[..n2]);
                 #[cfg(feature = "hash")]
-                self.hash.write(&slice2[..written2]);
+                if self.hashing {
+                    self.hash.write(&slice2[..written2]);
+                }
                 drain_guard.amount += written2;
 
                 // Apparently this is what clippy thinks is the best way of expressing this
@@ -360,8 +371,10 @@ impl DecodeBuffer {
             panic!("not decoding in place");
         };
         #[cfg(feature = "hash")]
-        self.hash
-            .write(&linear.data[linear.window_start..linear.window_start + amount]);
+        if self.hashing {
+            self.hash
+                .write(&linear.data[linear.window_start..linear.window_start + amount]);
+        }
         linear.window_start += amount;
         amount
     }
