@@ -51,6 +51,9 @@ enum Commands {
             verbatim_doc_comment
         )]
         level: u8,
+        /// How many threads to compress with. More than one reads the whole file into memory.
+        #[arg(short = 'T', long, default_value_t = 1)]
+        threads: usize,
     },
     Decompress {
         /// .zst archive to decompress
@@ -81,9 +84,10 @@ fn main() -> color_eyre::Result<()> {
             input_file,
             output_file,
             level,
+            threads,
         } => {
             let output_file = output_file.unwrap_or_else(|| add_extension(&input_file, ".zst"));
-            compress(input_file, output_file, level)?;
+            compress(input_file, output_file, level, threads)?;
         }
         Commands::Decompress {
             input_file,
@@ -101,7 +105,7 @@ fn main() -> color_eyre::Result<()> {
     Ok(())
 }
 
-fn compress(input: PathBuf, output: PathBuf, level: u8) -> color_eyre::Result<()> {
+fn compress(input: PathBuf, output: PathBuf, level: u8, threads: usize) -> color_eyre::Result<()> {
     info!("compressing {input:?} to {output:?}");
     let compression_level: ruzstd::encoding::CompressionLevel = match level {
         0 => CompressionLevel::Uncompressed,
@@ -113,13 +117,22 @@ fn compress(input: PathBuf, output: PathBuf, level: u8) -> color_eyre::Result<()
             unimplemented!("unsupported compression level: {}", level);
         }
     };
-    let source_file = File::open(input).wrap_err("failed to open input file")?;
+    let source_file = File::open(&input).wrap_err("failed to open input file")?;
     let source_size = source_file.metadata()?.len() as usize;
-    let buffered_source = BufReader::new(source_file);
-    let encoder_input = ProgressMonitor::new(buffered_source, source_size);
-    let output: File = File::create(output).wrap_err("failed to open output file for writing")?;
+    let mut output: File =
+        File::create(output).wrap_err("failed to open output file for writing")?;
 
-    ruzstd::encoding::compress(encoder_input, &output, compression_level);
+    if threads > 1 {
+        let data = std::fs::read(&input).wrap_err("failed to read input file")?;
+        let compressed =
+            ruzstd::encoding::compress_to_vec_parallel(&data, compression_level, threads);
+        std::io::Write::write_all(&mut output, &compressed)
+            .wrap_err("failed to write output file")?;
+    } else {
+        let buffered_source = BufReader::new(source_file);
+        let encoder_input = ProgressMonitor::new(buffered_source, source_size);
+        ruzstd::encoding::compress(encoder_input, &output, compression_level);
+    }
     let compressed_size = output.metadata()?.len();
     let compression_ratio = compressed_size as f64 / source_size as f64 * 100.0;
     info!(
