@@ -3,6 +3,7 @@ use core::convert::TryInto;
 /// Zstandard encodes some types of data in a way that the data must be read
 /// back to front to decode it properly. `BitReaderReversed` provides a
 /// convenient interface to do that.
+#[derive(Clone, Copy)]
 pub struct BitReaderReversed<'s> {
     /// The index of the last read byte in the source.
     index: usize,
@@ -72,14 +73,20 @@ impl<'s> BitReaderReversed<'s> {
             // We can safely move the window contained in `bit_container` down by `bytes_consumed`
             self.refill_unchecked();
         } else if bytes_consumed != 0 {
-            self.refill_slow(bytes_consumed);
+            // By value, so the reader's address doesn't escape and it can stay in registers
+            *self = Self::refill_slow(*self, bytes_consumed);
         }
     }
 
     /// Refill when fewer than `bytes_consumed` bytes of the source are left.
     #[cold]
     #[inline(never)]
-    fn refill_slow(&mut self, bytes_consumed: usize) {
+    fn refill_slow(mut reader: Self, bytes_consumed: usize) -> Self {
+        reader.refill_slow_in_place(bytes_consumed);
+        reader
+    }
+
+    fn refill_slow_in_place(&mut self, bytes_consumed: usize) {
         debug_assert!(self.index < bytes_consumed);
         if self.index > 0 {
             // Read the last portion of source into the `bit_container`

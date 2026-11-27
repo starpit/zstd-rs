@@ -61,7 +61,7 @@ pub fn decode_sequences<E: From<DecodeSequenceError>>(
         decode_sequences_with_rle(section, &mut br, scratch, execute)
     } else {
         update_seq_tables(scratch);
-        decode_sequences_without_rle(section, &mut br, scratch, execute)
+        decode_sequences_without_rle(section, br, scratch, execute)
     }
 }
 
@@ -250,6 +250,13 @@ fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
     // in between.
     let (of_add, ml_add, ll_add) = if of.extra_bits + ml.extra_bits + ll.extra_bits <= 56 {
         br.get_bits_triple_unchecked(of.extra_bits, ml.extra_bits, ll.extra_bits)
+    } else if UNCHECKED {
+        // At most 31 bits for the offset, then a refill for at most 16 + 16. No calls (to the
+        // checked refill) in the unchecked loop, they would make it keep more on the stack.
+        let (of_add, _, _) = br.get_bits_triple_unchecked(of.extra_bits, 0, 0);
+        br.refill_unchecked();
+        let (_, ml_add, ll_add) = br.get_bits_triple_unchecked(0, ml.extra_bits, ll.extra_bits);
+        (of_add, ml_add, ll_add)
     } else {
         br.get_bits_triple(of.extra_bits, ml.extra_bits, ll.extra_bits)
     };
@@ -283,10 +290,12 @@ fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
 #[inline(always)]
 fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     section: &SequencesHeader,
-    br: &mut BitReaderReversed<'_>,
+    // By value: a reader of its own, which nothing else borrows, can stay in registers
+    mut br: BitReaderReversed<'_>,
     scratch: &FSEScratch,
     mut execute: impl ExecuteSequence<E>,
 ) -> Result<(), E> {
+    let br = &mut br;
     let mut states = [0; 3];
     for (state, table) in [
         (0, &scratch.literal_lengths),
@@ -303,9 +312,9 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
     let mut seq_idx = 0;
     const UNROLL: u32 = 4;
 
-    // A sequence reads at most 56 bits after the first refill (more are read with checked
-    // refills) and 26 for the states after the second. Unchecked refills can't run out of input
-    // while four sequences read at most 4 * (56 + 26) bits, 41 bytes.
+    // A sequence reads at most 16 + 16 + 31 extra bits and 9 + 9 + 8 bits for the states.
+    // Unchecked refills can't run out of input while four sequences read at most 4 * 89 bits,
+    // 45 bytes.
     const MAX_BYTES_READ_PER_LOOP: usize = 48;
 
     if section.num_sequences > UNROLL {
