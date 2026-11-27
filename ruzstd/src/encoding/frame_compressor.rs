@@ -9,10 +9,9 @@ use twox_hash::XxHash64;
 use core::hash::Hasher;
 
 use super::{
-    block_header::BlockHeader, frame_header::FrameHeader, levels::*,
+    block_header::BlockHeader, blocks::FseTables, frame_header::FrameHeader, levels::*,
     match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
 };
-use crate::fse::fse_encoder::{default_ll_table, default_ml_table, default_of_table, FSETable};
 
 use crate::io::{Read, Write};
 
@@ -44,28 +43,6 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     hasher: XxHash64,
 }
 
-pub(crate) struct FseTables {
-    pub(crate) ll_default: FSETable,
-    pub(crate) ll_previous: Option<FSETable>,
-    pub(crate) ml_default: FSETable,
-    pub(crate) ml_previous: Option<FSETable>,
-    pub(crate) of_default: FSETable,
-    pub(crate) of_previous: Option<FSETable>,
-}
-
-impl FseTables {
-    pub fn new() -> Self {
-        Self {
-            ll_default: default_ll_table(),
-            ll_previous: None,
-            ml_default: default_ml_table(),
-            ml_previous: None,
-            of_default: default_of_table(),
-            of_previous: None,
-        }
-    }
-}
-
 pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
     pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
@@ -90,9 +67,7 @@ impl<M: Matcher> CompressState<M> {
     fn reset(&mut self, level: CompressionLevel) {
         self.matcher.reset(level);
         self.last_huff_table = None;
-        self.fse_tables.ll_previous = None;
-        self.fse_tables.ml_previous = None;
-        self.fse_tables.of_previous = None;
+        self.fse_tables.reset();
         self.offset_hist = INITIAL_OFFSET_HIST;
     }
 }

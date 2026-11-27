@@ -162,12 +162,6 @@ impl FSETable {
         self.rebuild(&probs, 0);
     }
 
-    pub(crate) fn rle(symbol: u8) -> Self {
-        let mut table = Self::empty();
-        table.rebuild_rle(symbol);
-        table
-    }
-
     /// Builds the table from normalized probabilities (`FSE_buildCTable` in the reference implementation)
     fn rebuild(&mut self, probs: &[i32; 256], acc_log: u8) {
         let table_size = 1usize << acc_log;

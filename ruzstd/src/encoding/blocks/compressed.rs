@@ -6,7 +6,7 @@ use crate::{
     decoding::sequence_execution::do_offset_history,
     encoding::frame_compressor::CompressState,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_symbol_counts, FSETable},
+    fse::fse_encoder::{default_ll_table, default_ml_table, default_of_table, FSETable},
     huff0::huff0_encoder,
 };
 
@@ -19,9 +19,8 @@ use crate::{
 #[must_use]
 pub(crate) struct BlockStateUpdate {
     huff_table: Option<huff0_encoder::HuffmanTable>,
-    ll_table: Option<FSETable>,
-    ml_table: Option<FSETable>,
-    of_table: Option<FSETable>,
+    /// The table modes used for the sequence streams, if there are sequences
+    table_modes: Option<[TableMode; 3]>,
     offset_hist: [u32; 3],
 }
 
@@ -30,14 +29,10 @@ impl BlockStateUpdate {
         if let Some(table) = self.huff_table {
             state.last_huff_table = Some(table);
         }
-        if let Some(table) = self.ll_table {
-            state.fse_tables.ll_previous = Some(table);
-        }
-        if let Some(table) = self.ml_table {
-            state.fse_tables.ml_previous = Some(table);
-        }
-        if let Some(table) = self.of_table {
-            state.fse_tables.of_previous = Some(table);
+        if let Some([ll_mode, ml_mode, of_mode]) = self.table_modes {
+            state.fse_tables.ll.commit(ll_mode);
+            state.fse_tables.ml.commit(ml_mode);
+            state.fse_tables.of.commit(of_mode);
         }
         state.offset_hist = self.offset_hist;
     }
@@ -93,9 +88,7 @@ pub fn compress_block<M: Matcher>(
 
     let mut update = BlockStateUpdate {
         huff_table: None,
-        ll_table: None,
-        ml_table: None,
-        of_table: None,
+        table_modes: None,
         offset_hist,
     };
 
@@ -129,43 +122,25 @@ pub fn compress_block<M: Matcher>(
             of_counts[seq.of.code as usize] += 1;
         }
 
-        let tables = &*fse_tables;
-        let ll_mode = choose_table(
-            tables.ll_previous.as_ref(),
-            &tables.ll_default,
-            &ll_counts,
-            LL_MAX_LOG,
-        );
-        let ml_mode = choose_table(
-            tables.ml_previous.as_ref(),
-            &tables.ml_default,
-            &ml_counts,
-            ML_MAX_LOG,
-        );
-        let of_mode = choose_table(
-            tables.of_previous.as_ref(),
-            &tables.of_default,
-            &of_counts,
-            OF_MAX_LOG,
-        );
+        let ll_mode = fse_tables.ll.choose(&ll_counts);
+        let ml_mode = fse_tables.ml.choose(&ml_counts);
+        let of_mode = fse_tables.of.choose(&of_counts);
 
-        writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
+        writer.write_bits(encode_fse_table_modes(ll_mode, ml_mode, of_mode), 8);
 
-        encode_table(&ll_mode, &mut writer);
-        encode_table(&of_mode, &mut writer);
-        encode_table(&ml_mode, &mut writer);
+        encode_table(ll_mode, &fse_tables.ll, &mut writer);
+        encode_table(of_mode, &fse_tables.of, &mut writer);
+        encode_table(ml_mode, &fse_tables.ml, &mut writer);
 
         encode_sequences(
             codes,
             &mut writer,
-            ll_mode.as_ref(),
-            ml_mode.as_ref(),
-            of_mode.as_ref(),
+            fse_tables.ll.table(ll_mode),
+            fse_tables.ml.table(ml_mode),
+            fse_tables.of.table(of_mode),
         );
 
-        update.ll_table = ll_mode.into_table_for_repeat();
-        update.ml_table = ml_mode.into_table_for_repeat();
-        update.of_table = of_mode.into_table_for_repeat();
+        update.table_modes = Some([ll_mode, ml_mode, of_mode]);
     }
     writer.flush();
     update
@@ -200,88 +175,152 @@ fn encode_offset_value(offset: u32, lit_len: u32, offset_hist: &mut [u32; 3]) ->
     offset_value
 }
 
-#[derive(Clone)]
-#[allow(clippy::large_enum_variant)]
-enum FseTableMode<'a> {
-    Predefined(&'a FSETable),
-    Encoded(FSETable),
-    RepeateLast(&'a FSETable),
-    Rle(u8, FSETable),
+/// How the table of a sequence stream is chosen (`Symbol_Compression_Mode`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TableMode {
+    Predefined,
+    /// Every symbol is the same, the table is in [`StreamTables::scratch`]
+    Rle(u8),
+    /// A table built for this block, in [`StreamTables::scratch`]
+    New,
+    /// The table of the previous block
+    Repeat,
 }
 
-impl FseTableMode<'_> {
-    pub fn as_ref(&self) -> &FSETable {
-        match self {
-            Self::Predefined(t) => t,
-            Self::RepeateLast(t) => t,
-            Self::Encoded(t) => t,
-            Self::Rle(_, t) => t,
+/// Which table the repeat mode refers to
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviousTable {
+    /// No block with sequences yet in this frame
+    None,
+    Predefined,
+    /// [`StreamTables::previous_table`]
+    Custom,
+}
+
+/// The FSE tables of the three sequence streams
+pub(crate) struct FseTables {
+    pub(crate) ll: StreamTables,
+    pub(crate) ml: StreamTables,
+    pub(crate) of: StreamTables,
+}
+
+impl FseTables {
+    pub(crate) fn new() -> Self {
+        Self {
+            ll: StreamTables::new(default_ll_table(), LL_MAX_LOG),
+            ml: StreamTables::new(default_ml_table(), ML_MAX_LOG),
+            of: StreamTables::new(default_of_table(), OF_MAX_LOG),
         }
     }
 
-    /// The table a later block refers to when it uses the repeat mode,
-    /// or `None` if that stays the same as before this block.
-    fn into_table_for_repeat(self) -> Option<FSETable> {
-        match self {
-            Self::Predefined(t) => Some(t.clone()),
-            Self::Encoded(t) | Self::Rle(_, t) => Some(t),
-            Self::RepeateLast(_) => None,
-        }
+    /// Forget the tables of previous blocks, for a new frame
+    pub(crate) fn reset(&mut self) {
+        self.ll.previous = PreviousTable::None;
+        self.ml.previous = PreviousTable::None;
+        self.of.previous = PreviousTable::None;
     }
 }
 
-/// Picks the cheapest way to encode the symbols in `counts` (indexed by symbol):
-/// RLE, the predefined table, the table of the previous block, or a new table built
-/// for this block (which costs the bits for its description on top).
-fn choose_table<'a>(
-    previous: Option<&'a FSETable>,
-    default_table: &'a FSETable,
-    counts: &[usize],
+/// The tables of one sequence stream. New tables are built in place, so no allocations
+/// are needed once the tables have reached their maximum size.
+pub(crate) struct StreamTables {
+    default: FSETable,
+    previous: PreviousTable,
+    previous_table: FSETable,
+    /// Where new and RLE tables are built. Swapped with `previous_table` once a block using it is emitted.
+    scratch: FSETable,
+    /// For measuring the size of a table description
+    description: Vec<u8>,
     max_log: u8,
-) -> FseTableMode<'a> {
-    let mut used_symbols = counts
-        .iter()
-        .enumerate()
-        .filter(|(_, count)| **count > 0)
-        .map(|(symbol, _)| symbol as u8);
-    let first_symbol = used_symbols.next().expect("at least one sequence");
-    let single_symbol = used_symbols.next().is_none();
+}
 
-    let mut best = None;
-    let mut consider = |mode: FseTableMode<'a>, cost: Option<usize>| {
-        if let Some(cost) = cost {
-            if best.as_ref().is_none_or(|(_, best_cost)| cost < *best_cost) {
-                best = Some((mode, cost));
-            }
+impl StreamTables {
+    fn new(default: FSETable, max_log: u8) -> Self {
+        Self {
+            default,
+            previous: PreviousTable::None,
+            previous_table: FSETable::empty(),
+            scratch: FSETable::empty(),
+            description: Vec::new(),
+            max_log,
         }
-    };
-
-    if single_symbol {
-        // The RLE byte is the only cost, encoding the symbols takes no bits at all
-        consider(
-            FseTableMode::Rle(first_symbol, FSETable::rle(first_symbol)),
-            Some(8 * COST_SCALE),
-        );
-    } else {
-        let table = build_table_from_symbol_counts(counts, max_log, true);
-        let mut description = BitWriter::new();
-        table.write_table(&mut description);
-        let cost = estimate_cost(&table, counts).map(|c| c + description.index() * COST_SCALE);
-        consider(FseTableMode::Encoded(table), cost);
-    }
-    consider(
-        FseTableMode::Predefined(default_table),
-        estimate_cost(default_table, counts),
-    );
-    if let Some(previous) = previous {
-        consider(
-            FseTableMode::RepeateLast(previous),
-            estimate_cost(previous, counts),
-        );
     }
 
-    best.expect("a new table or RLE can always encode the data")
-        .0
+    fn previous(&self) -> Option<&FSETable> {
+        match self.previous {
+            PreviousTable::None => None,
+            PreviousTable::Predefined => Some(&self.default),
+            PreviousTable::Custom => Some(&self.previous_table),
+        }
+    }
+
+    fn table(&self, mode: TableMode) -> &FSETable {
+        match mode {
+            TableMode::Predefined => &self.default,
+            TableMode::Rle(_) | TableMode::New => &self.scratch,
+            TableMode::Repeat => self.previous().unwrap(),
+        }
+    }
+
+    /// The block that used `mode` is emitted, so later blocks can repeat its table
+    fn commit(&mut self, mode: TableMode) {
+        match mode {
+            TableMode::Predefined => self.previous = PreviousTable::Predefined,
+            TableMode::Rle(_) | TableMode::New => {
+                core::mem::swap(&mut self.scratch, &mut self.previous_table);
+                self.previous = PreviousTable::Custom;
+            }
+            TableMode::Repeat => {}
+        }
+    }
+
+    /// Picks the cheapest way to encode the symbols in `counts` (indexed by symbol):
+    /// RLE, the predefined table, the table of the previous block, or a new table built
+    /// for this block (which costs the bits for its description on top).
+    fn choose(&mut self, counts: &[usize]) -> TableMode {
+        let mut used_symbols = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(symbol, _)| symbol as u8);
+        let first_symbol = used_symbols.next().expect("at least one sequence");
+        let single_symbol = used_symbols.next().is_none();
+
+        let mut best = None;
+        let mut consider = |mode: TableMode, cost: Option<usize>| {
+            if let Some(cost) = cost {
+                if best.is_none_or(|(_, best_cost)| cost < best_cost) {
+                    best = Some((mode, cost));
+                }
+            }
+        };
+
+        if single_symbol {
+            // The RLE byte is the only cost, encoding the symbols takes no bits at all
+            consider(TableMode::Rle(first_symbol), Some(8 * COST_SCALE));
+        } else {
+            self.scratch.rebuild_from_counts(counts, self.max_log, true);
+            self.description.clear();
+            let mut description = BitWriter::from(&mut self.description);
+            self.scratch.write_table(&mut description);
+            let description_bits = description.index();
+            let cost = estimate_cost(&self.scratch, counts)
+                .map(|cost| cost + description_bits * COST_SCALE);
+            consider(TableMode::New, cost);
+        }
+        consider(TableMode::Predefined, estimate_cost(&self.default, counts));
+        if let Some(previous) = self.previous() {
+            consider(TableMode::Repeat, estimate_cost(previous, counts));
+        }
+
+        let mode = best
+            .expect("a new table or RLE can always encode the data")
+            .0;
+        if let TableMode::Rle(symbol) = mode {
+            self.scratch.rebuild_rle(symbol);
+        }
+        mode
+    }
 }
 
 /// Costs are estimated in fractions of a bit, this is how many make up a bit
@@ -317,26 +356,21 @@ fn log2_scaled(x: u32) -> usize {
     int_part as usize * COST_SCALE + frac_part as usize * COST_SCALE / 256
 }
 
-fn encode_table(mode: &FseTableMode<'_>, writer: &mut BitWriter<&mut Vec<u8>>) {
+fn encode_table(mode: TableMode, tables: &StreamTables, writer: &mut BitWriter<&mut Vec<u8>>) {
     match mode {
-        FseTableMode::Predefined(_) => {}
-        FseTableMode::RepeateLast(_) => {}
-        FseTableMode::Encoded(table) => table.write_table(writer),
-        FseTableMode::Rle(symbol, _) => writer.write_bits(*symbol, 8),
+        TableMode::Predefined | TableMode::Repeat => {}
+        TableMode::New => tables.scratch.write_table(writer),
+        TableMode::Rle(symbol) => writer.write_bits(symbol, 8),
     }
 }
 
-fn encode_fse_table_modes(
-    ll_mode: &FseTableMode<'_>,
-    ml_mode: &FseTableMode<'_>,
-    of_mode: &FseTableMode<'_>,
-) -> u8 {
-    fn mode_to_bits(mode: &FseTableMode<'_>) -> u8 {
+fn encode_fse_table_modes(ll_mode: TableMode, ml_mode: TableMode, of_mode: TableMode) -> u8 {
+    fn mode_to_bits(mode: TableMode) -> u8 {
         match mode {
-            FseTableMode::Predefined(_) => 0,
-            FseTableMode::Rle(_, _) => 1,
-            FseTableMode::Encoded(_) => 2,
-            FseTableMode::RepeateLast(_) => 3,
+            TableMode::Predefined => 0,
+            TableMode::Rle(_) => 1,
+            TableMode::New => 2,
+            TableMode::Repeat => 3,
         }
     }
     mode_to_bits(ll_mode) << 6 | mode_to_bits(of_mode) << 4 | mode_to_bits(ml_mode) << 2
@@ -696,44 +730,41 @@ mod tests {
 
     #[test]
     fn single_symbol_streams_use_rle() {
-        let default = crate::fse::fse_encoder::default_ll_table();
+        let mut tables = FseTables::new();
         let mut counts = [0usize; 36];
         counts[0] = 1000;
-        assert!(matches!(
-            choose_table(None, &default, &counts, LL_MAX_LOG),
-            FseTableMode::Rle(0, _)
-        ));
+        assert_eq!(tables.ll.choose(&counts), TableMode::Rle(0));
     }
 
     #[test]
     fn few_sequences_use_the_predefined_table() {
-        let default = crate::fse::fse_encoder::default_ll_table();
+        let mut tables = FseTables::new();
         let mut counts = [0usize; 36];
         counts[3] = 1;
         counts[7] = 2;
-        assert!(matches!(
-            choose_table(None, &default, &counts, LL_MAX_LOG),
-            FseTableMode::Predefined(_)
-        ));
+        assert_eq!(tables.ll.choose(&counts), TableMode::Predefined);
     }
 
     #[test]
     fn previous_table_is_repeated_if_it_fits() {
-        let default = crate::fse::fse_encoder::default_ll_table();
+        let mut tables = FseTables::new();
         let mut counts = [0usize; 36];
         counts[0] = 500;
         counts[1] = 300;
         counts[20] = 200;
-        let previous = build_table_from_symbol_counts(&counts, LL_MAX_LOG, true);
-        assert!(matches!(
-            choose_table(Some(&previous), &default, &counts, LL_MAX_LOG),
-            FseTableMode::RepeateLast(_)
-        ));
+        assert_eq!(tables.ll.choose(&counts), TableMode::New);
+        tables.ll.commit(TableMode::New);
+        assert_eq!(tables.ll.choose(&counts), TableMode::Repeat);
+
         // A symbol the previous table can't encode rules it out
         counts[30] = 1;
-        assert!(!matches!(
-            choose_table(Some(&previous), &default, &counts, LL_MAX_LOG),
-            FseTableMode::RepeateLast(_)
-        ));
+        assert_ne!(tables.ll.choose(&counts), TableMode::Repeat);
+
+        // Without committing, the previous table stays what it was
+        counts[30] = 0;
+        assert_eq!(tables.ll.choose(&counts), TableMode::Repeat);
+
+        tables.reset();
+        assert_ne!(tables.ll.choose(&counts), TableMode::Repeat);
     }
 }
