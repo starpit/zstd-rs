@@ -61,6 +61,18 @@ impl RingBuffer {
         self.tail = 0;
     }
 
+    /// `idx % self.cap` for `idx < 2 * self.cap`, which holds for any position plus an amount
+    /// that fits into the buffer. Avoids a division.
+    #[inline(always)]
+    fn wrap(&self, idx: usize) -> usize {
+        debug_assert!(idx < 2 * self.cap.max(1));
+        if idx >= self.cap {
+            idx - self.cap
+        } else {
+            idx
+        }
+    }
+
     /// Ensure that there's space for `amount` elements in the buffer.
     #[inline(always)]
     pub fn reserve(&mut self, amount: usize) {
@@ -142,7 +154,7 @@ impl RingBuffer {
         // SAFETY: Upholds invariant 2 by writing initialized memory
         unsafe { self.buf.as_ptr().add(self.tail).write(byte) };
         // SAFETY: Upholds invariant 3 by wrapping `tail` around
-        self.tail = (self.tail + 1) % self.cap;
+        self.tail = self.wrap(self.tail + 1);
     }
 
     /// Fetch the byte stored at the selected index from the buffer, returning it, or
@@ -152,7 +164,7 @@ impl RingBuffer {
         if idx < self.len() {
             // SAFETY: Establishes invariants on memory being initialized and the range being in-bounds
             // (Invariants 2 & 3)
-            let idx = (self.head + idx) % self.cap;
+            let idx = self.wrap(self.head + idx);
             Some(unsafe { self.buf.as_ptr().add(idx).read() })
         } else {
             None
@@ -191,7 +203,7 @@ impl RingBuffer {
             }
         }
         // SAFETY: Upholds invariant 3 by wrapping `tail` around.
-        self.tail = (self.tail + len) % self.cap;
+        self.tail = self.wrap(self.tail + len);
     }
 
     /// Append the first `len` bytes of `data`.
@@ -230,7 +242,7 @@ impl RingBuffer {
             }
         }
         // SAFETY: Upholds invariant 3 by wrapping `tail` around.
-        self.tail = (self.tail + len) % self.cap;
+        self.tail = self.wrap(self.tail + len);
     }
 
     /// Advance head past `amount` elements, effectively removing
@@ -240,7 +252,7 @@ impl RingBuffer {
         let amount = usize::min(amount, self.len());
         // SAFETY: we maintain invariant 2 here since this will always lead to a smaller buffer
         // for amount≤len
-        self.head = (self.head + amount) % self.cap;
+        self.head = self.wrap(self.head + amount);
     }
 
     /// Return the size of the two contiguous occupied sections of memory used
@@ -417,7 +429,7 @@ impl RingBuffer {
                 // D: Destination bytes, going to be copied from S bytes
                 // _: Uninvolved bytes in the writable section
 
-                let start = (self.head + start) % self.cap;
+                let start = self.wrap(self.head + start);
 
                 let src = (
                     // SAFETY: `len <= isize::MAX` and fits the memory range of `buf`
@@ -504,7 +516,7 @@ impl RingBuffer {
             }
         }
 
-        self.tail = (self.tail + len) % self.cap;
+        self.tail = self.wrap(self.tail + len);
     }
 
     pub fn extend_and_fill(&mut self, fill_with: u8, fill_length: usize) {
@@ -525,7 +537,7 @@ impl RingBuffer {
                 ptr2.write_bytes(fill_with, fill2);
             }
         }
-        self.tail = (self.tail + fill_length) % self.cap;
+        self.tail = self.wrap(self.tail + fill_length);
     }
 
     pub fn extend_from_reader<R: Read>(
@@ -554,7 +566,7 @@ impl RingBuffer {
             };
             read.read_exact(s2)?;
         }
-        self.tail = (self.tail + fill_length) % self.cap;
+        self.tail = self.wrap(self.tail + fill_length);
         Ok(())
     }
 
@@ -615,7 +627,7 @@ impl RingBuffer {
         copy_with_checks(
             m1_ptr, m2_ptr, f1_ptr, f2_ptr, m1_in_f1, m2_in_f1, m1_in_f2, m2_in_f2,
         );
-        self.tail = (self.tail + len) % self.cap;
+        self.tail = self.wrap(self.tail + len);
     }
 }
 
