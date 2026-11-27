@@ -9,8 +9,12 @@ pub(crate) mod util;
 
 mod frame_compressor;
 mod levels;
+#[cfg(feature = "std")]
+mod parallel;
 pub use frame_compressor::FrameCompressor;
 pub use match_generator::MatchGeneratorDriver;
+#[cfg(feature = "std")]
+pub use parallel::compress_to_vec_parallel;
 
 use crate::io::{Read, Write};
 use alloc::vec::Vec;

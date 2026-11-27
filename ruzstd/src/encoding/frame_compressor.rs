@@ -53,7 +53,7 @@ pub(crate) struct CompressState<M: Matcher> {
 }
 
 impl<M: Matcher> CompressState<M> {
-    fn new(matcher: M) -> Self {
+    pub(crate) fn new(matcher: M) -> Self {
         Self {
             matcher,
             last_huff_table: None,
@@ -64,7 +64,7 @@ impl<M: Matcher> CompressState<M> {
     }
 
     /// Forget everything the decoder of a new frame won't know about
-    fn reset(&mut self, level: CompressionLevel) {
+    pub(crate) fn reset(&mut self, level: CompressionLevel) {
         self.matcher.reset(level);
         self.last_huff_table = None;
         self.fse_tables.reset();

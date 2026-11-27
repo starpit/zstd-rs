@@ -37,6 +37,7 @@ On the compression side:
   - [ ] Better (roughly level 7)
   - [ ] Best (roughly level 11)
 - [x] Checksums
+- [x] Multithreaded compression of large inputs (`compress_to_vec_parallel`)
 - [ ] Dictionaries
 
 ## Dictionary Generation
