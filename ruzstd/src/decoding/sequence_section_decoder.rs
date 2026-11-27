@@ -195,22 +195,21 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
             br.refill_unchecked();
             let sequence1 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
+            execute(sequence1)?;
 
             br.refill_unchecked();
             let sequence2 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
+            execute(sequence2)?;
 
             br.refill_unchecked();
             let sequence3 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
+            execute(sequence3)?;
 
             br.refill_unchecked();
             let sequence4 = decode_sequence_without_rle(br, &mut ll_dec, &mut ml_dec, &mut of_dec)?;
             FSEDecoder::update_state_triple::<true>(&mut ll_dec, &mut ml_dec, &mut of_dec, br);
-
-            execute(sequence1)?;
-            execute(sequence2)?;
-            execute(sequence3)?;
             execute(sequence4)?;
 
             seq_idx += UNROLL;
