@@ -213,10 +213,10 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                     header.serialize(output);
                     output.extend_from_slice(&uncompressed_data);
                 }
-                CompressionLevel::Fastest => {
+                CompressionLevel::Fastest | CompressionLevel::Default => {
                     compress_matched(&mut self.state, last_block, uncompressed_data, output)
                 }
-                _ => {
+                CompressionLevel::Better | CompressionLevel::Best => {
                     unimplemented!();
                 }
             }
@@ -532,7 +532,10 @@ mod tests {
                         "Decoded data did not match the original input during compression"
                     );
                     // Compressed encoding
-                    for level in [crate::encoding::CompressionLevel::Fastest] {
+                    for level in [
+                        crate::encoding::CompressionLevel::Fastest,
+                        crate::encoding::CompressionLevel::Default,
+                    ] {
                         let mut input = data;
                         let compressed = encode_ruzstd_compressed(&mut input, level);
                         let decoded = decode_zstd(&compressed).unwrap();

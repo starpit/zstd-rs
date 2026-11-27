@@ -2,6 +2,7 @@
 
 pub(crate) mod block_header;
 pub(crate) mod blocks;
+mod double_fast;
 pub(crate) mod frame_header;
 pub(crate) mod match_generator;
 pub(crate) mod util;
@@ -54,7 +55,7 @@ pub enum CompressionLevel {
     /// or the one used by the official compressor when no level
     /// is specified.
     ///
-    /// UNIMPLEMENTED
+    /// Uses a 2 MiB window, so the decoder needs that much memory.
     Default,
     /// This level is roughly equivalent to Zstd level 7.
     ///
