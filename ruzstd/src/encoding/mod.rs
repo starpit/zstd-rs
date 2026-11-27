@@ -101,6 +101,119 @@ pub trait Matcher {
     ///
     /// May change after a call to reset with a different compression level
     fn window_size(&self) -> u64;
+    /// Like [`Matcher::start_matching`], but collects the sequences in `sequences`.
+    ///
+    /// The default implementation calls [`Matcher::start_matching`] with [`BlockSequences::push`].
+    /// Matchers can implement it themselves to avoid going through a callback for every sequence.
+    fn start_matching_into(&mut self, sequences: &mut BlockSequences) {
+        self.start_matching(|seq| sequences.push(seq));
+    }
+}
+
+/// The literals and sequences of a block, see [`Matcher::start_matching_into`]
+pub struct BlockSequences {
+    /// The first `num_literals` bytes are the literals. The buffer is longer than that, so
+    /// literals can be copied in chunks that run past their end.
+    literals: Vec<u8>,
+    num_literals: usize,
+    sequences: Vec<RawSequence>,
+}
+
+/// A sequence with the offset as the actual distance, before the encoder turns it into an offset value
+#[derive(Clone, Copy)]
+pub(crate) struct RawSequence {
+    pub(crate) literal_len: u32,
+    pub(crate) match_len: u32,
+    pub(crate) offset: u32,
+}
+
+impl BlockSequences {
+    /// Literals are copied in chunks of this size
+    const CHUNK: usize = 16;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            literals: Vec::new(),
+            num_literals: 0,
+            sequences: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.num_literals = 0;
+        self.sequences.clear();
+    }
+
+    /// Adds a sequence (or the literals at the end of the block)
+    pub fn push(&mut self, sequence: Sequence<'_>) {
+        match sequence {
+            Sequence::Literals { literals } => self.push_literals(literals, 0, literals.len()),
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => self.push_sequence(literals, 0, literals.len(), offset, match_len),
+        }
+    }
+
+    /// Adds a sequence whose literals are `data[literals_start..literals_end]`.
+    /// The data after them makes copying them cheaper.
+    #[inline(always)]
+    pub(crate) fn push_sequence(
+        &mut self,
+        data: &[u8],
+        literals_start: usize,
+        literals_end: usize,
+        offset: usize,
+        match_len: usize,
+    ) {
+        self.push_literals(data, literals_start, literals_end);
+        self.sequences.push(RawSequence {
+            literal_len: (literals_end - literals_start) as u32,
+            match_len: match_len as u32,
+            offset: offset as u32,
+        });
+    }
+
+    /// Adds `data[start..end]` to the literals
+    #[inline(always)]
+    pub(crate) fn push_literals(&mut self, data: &[u8], start: usize, end: usize) {
+        let len = end - start;
+        let pos = self.num_literals;
+        if self.literals.len() < pos + len + Self::CHUNK {
+            // Only grows (and zeroes) the buffer up to its largest size once
+            self.literals
+                .resize((pos + len + Self::CHUNK).max(2 * self.literals.len()), 0);
+        }
+        let chunked_len = len.next_multiple_of(Self::CHUNK);
+        if start + chunked_len <= data.len() {
+            // Most runs of literals are short, fixed size copies are much cheaper than calling
+            // memcpy for them. The copy may write past the literals, the buffer has room for that.
+            for offset in (0..chunked_len).step_by(Self::CHUNK) {
+                let chunk = &data[start + offset..start + offset + Self::CHUNK];
+                self.literals[pos + offset..pos + offset + Self::CHUNK].copy_from_slice(chunk);
+            }
+        } else {
+            self.literals[pos..pos + len].copy_from_slice(&data[start..end]);
+        }
+        self.num_literals += len;
+    }
+
+    /// Makes room for at least `len` more literals
+    pub(crate) fn reserve_literals(&mut self, len: usize) {
+        let needed = self.num_literals + len + Self::CHUNK;
+        if self.literals.len() < needed {
+            self.literals.resize(needed, 0);
+        }
+    }
+
+    pub(crate) fn literals(&self) -> &[u8] {
+        &self.literals[..self.num_literals]
+    }
+
+    pub(crate) fn sequences(&self) -> &[RawSequence] {
+        &self.sequences
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]

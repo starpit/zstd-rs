@@ -159,3 +159,77 @@ fn reused_compressor_produces_the_same_output_as_a_new_one() {
         assert_eq!(reused_output, compress_to_vec(input.as_slice(), level));
     }
 }
+
+/// A matcher that only implements the required methods of [`crate::encoding::Matcher`]
+/// (so it uses the default `start_matching_into`) and hands out literals from its own buffer
+#[test]
+fn custom_matcher_with_default_methods_roundtrips() {
+    use crate::encoding::{MatchGeneratorDriver, Matcher, Sequence};
+
+    /// Copies every sequence of the built in matcher, literals into a buffer of its own
+    struct Wrapper {
+        inner: MatchGeneratorDriver,
+        own_literals: Vec<u8>,
+    }
+    impl Matcher for Wrapper {
+        fn get_next_space(&mut self) -> Vec<u8> {
+            self.inner.get_next_space()
+        }
+        fn get_last_space(&mut self) -> &[u8] {
+            self.inner.get_last_space()
+        }
+        fn commit_space(&mut self, space: Vec<u8>) {
+            self.inner.commit_space(space)
+        }
+        fn skip_matching(&mut self) {
+            self.inner.skip_matching()
+        }
+        fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
+            let own_literals = &mut self.own_literals;
+            self.inner.start_matching(|seq| {
+                own_literals.clear();
+                match seq {
+                    Sequence::Literals { literals } => {
+                        own_literals.extend_from_slice(literals);
+                        handle_sequence(Sequence::Literals {
+                            literals: own_literals,
+                        })
+                    }
+                    Sequence::Triple {
+                        literals,
+                        offset,
+                        match_len,
+                    } => {
+                        own_literals.extend_from_slice(literals);
+                        handle_sequence(Sequence::Triple {
+                            literals: own_literals,
+                            offset,
+                            match_len,
+                        })
+                    }
+                }
+            })
+        }
+        fn reset(&mut self, level: CompressionLevel) {
+            self.inner.reset(level)
+        }
+        fn window_size(&self) -> u64 {
+            self.inner.window_size()
+        }
+    }
+
+    let data = text_like(500_000);
+    let matcher = Wrapper {
+        inner: MatchGeneratorDriver::new(128 * 1024),
+        own_literals: Vec::new(),
+    };
+    let mut compressor = FrameCompressor::new_with_matcher(matcher, CompressionLevel::Default);
+    compressor.set_source(data.as_slice());
+    compressor.set_drain(Vec::new());
+    compressor.compress();
+    let compressed = compressor.take_drain().unwrap();
+    assert_eq!(
+        compressed,
+        compress_to_vec(data.as_slice(), CompressionLevel::Default)
+    );
+}

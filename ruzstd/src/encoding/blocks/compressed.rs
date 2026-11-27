@@ -5,7 +5,7 @@ use crate::{
     blocks::sequence_section::{MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, MAX_OFFSET_CODE},
     decoding::sequence_execution::do_offset_history,
     encoding::frame_compressor::CompressState,
-    encoding::{Matcher, Sequence},
+    encoding::{BlockSequences, Matcher},
     fse::fse_encoder::{default_ll_table, default_ml_table, default_of_table, FSETable},
     huff0::huff0_encoder,
 };
@@ -39,11 +39,18 @@ impl BlockStateUpdate {
 }
 
 /// Buffers [`compress_block`] needs for every block, kept to avoid allocating them again
-#[derive(Default)]
 pub(crate) struct BlockScratch {
-    literals: Vec<u8>,
-    sequences: Vec<crate::blocks::sequence_section::Sequence>,
+    sequences: BlockSequences,
     codes: Vec<SequenceCodes>,
+}
+
+impl Default for BlockScratch {
+    fn default() -> Self {
+        Self {
+            sequences: BlockSequences::new(),
+            codes: Vec::new(),
+        }
+    }
 }
 
 /// A block of [`crate::common::BlockType::Compressed`]
@@ -61,30 +68,21 @@ pub fn compress_block<M: Matcher>(
         offset_hist,
         scratch,
     } = state;
-    let BlockScratch {
-        literals: literals_vec,
-        sequences,
-        codes,
-    } = scratch;
-    literals_vec.clear();
+    let BlockScratch { sequences, codes } = scratch;
     sequences.clear();
+    matcher.start_matching_into(sequences);
+    let literals_vec = sequences.literals();
+
     let mut offset_hist = *offset_hist;
-    matcher.start_matching(|seq| match seq {
-        Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
-        Sequence::Triple {
-            literals,
-            offset,
-            match_len,
-        } => {
-            literals_vec.extend_from_slice(literals);
-            let ll = literals.len() as u32;
-            sequences.push(crate::blocks::sequence_section::Sequence {
-                ll,
-                ml: match_len as u32,
-                of: encode_offset_value(offset as u32, ll, &mut offset_hist),
-            });
-        }
-    });
+    codes.clear();
+    codes.extend(sequences.sequences().iter().map(|sequence| {
+        let ll = sequence.literal_len;
+        SequenceCodes::new(&crate::blocks::sequence_section::Sequence {
+            ll,
+            ml: sequence.match_len,
+            of: encode_offset_value(sequence.offset, ll, &mut offset_hist),
+        })
+    }));
 
     let mut update = BlockStateUpdate {
         huff_table: None,
@@ -106,13 +104,10 @@ pub fn compress_block<M: Matcher>(
 
     // sequences section
 
-    if sequences.is_empty() {
+    if codes.is_empty() {
         writer.write_bits(0u8, 8);
     } else {
-        encode_seqnum(sequences.len(), &mut writer);
-
-        codes.clear();
-        codes.extend(sequences.iter().map(SequenceCodes::new));
+        encode_seqnum(codes.len(), &mut writer);
         let mut ll_counts = [0usize; MAX_LITERAL_LENGTH_CODE as usize + 1];
         let mut ml_counts = [0usize; MAX_MATCH_LENGTH_CODE as usize + 1];
         let mut of_counts = [0usize; MAX_OFFSET_CODE as usize + 1];

@@ -16,7 +16,7 @@
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
-use super::Sequence;
+use super::{BlockSequences, Sequence};
 use crate::common::MAX_BLOCK_SIZE;
 
 /// Which of the strategies a [`HashMatcher`] uses
@@ -173,16 +173,23 @@ impl HashMatcher {
 
     /// Generates the sequences for the current block
     pub(crate) fn start_matching(&mut self, handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
+        let mut sink = CallbackSink(handle_sequence);
         match self.strategy {
-            Strategy::Fast => self.start_matching_with::<FastParams>(handle_sequence),
-            Strategy::DoubleFast => self.start_matching_with::<DoubleFastParams>(handle_sequence),
+            Strategy::Fast => self.start_matching_with::<FastParams>(&mut sink),
+            Strategy::DoubleFast => self.start_matching_with::<DoubleFastParams>(&mut sink),
         }
     }
 
-    fn start_matching_with<P: Params>(
-        &mut self,
-        mut handle_sequence: impl for<'a> FnMut(Sequence<'a>),
-    ) {
+    /// Generates the sequences for the current block into `sequences`
+    pub(crate) fn start_matching_into(&mut self, sequences: &mut BlockSequences) {
+        sequences.reserve_literals(self.current_block().len());
+        match self.strategy {
+            Strategy::Fast => self.start_matching_with::<FastParams>(sequences),
+            Strategy::DoubleFast => self.start_matching_with::<DoubleFastParams>(sequences),
+        }
+    }
+
+    fn start_matching_with<P: Params>(&mut self, sink: &mut impl SequenceSink) {
         let window_size = 1usize << P::WINDOW_LOG;
         let Self {
             history,
@@ -280,11 +287,7 @@ impl HashMatcher {
                 continue;
             }
 
-            handle_sequence(Sequence::Triple {
-                literals: &data[anchor..match_start],
-                offset,
-                match_len,
-            });
+            sink.sequence(data, anchor, match_start, offset, match_len);
             if offset != recent_offsets[0] {
                 *recent_offsets = [offset, recent_offsets[0]];
             }
@@ -308,11 +311,7 @@ impl HashMatcher {
                     let match_len = 4 + common_prefix_len(data, pos + 4 - rep, pos + 4);
                     recent_offsets.swap(0, 1);
                     insert(table, long_table, pos);
-                    handle_sequence(Sequence::Triple {
-                        literals: &[],
-                        offset: rep,
-                        match_len,
-                    });
+                    sink.sequence(data, pos, pos, rep, match_len);
                     pos += match_len;
                     anchor = pos;
                 }
@@ -320,10 +319,70 @@ impl HashMatcher {
         }
 
         if anchor < end {
-            handle_sequence(Sequence::Literals {
-                literals: &data[anchor..],
-            });
+            sink.literals(data, anchor);
         }
+    }
+}
+
+/// Where the matching loop puts the sequences it finds. Generic, so the loop is compiled
+/// for each kind of sink without any indirection.
+trait SequenceSink {
+    /// A sequence with the literals `data[literals_start..literals_end]`
+    fn sequence(
+        &mut self,
+        data: &[u8],
+        literals_start: usize,
+        literals_end: usize,
+        offset: usize,
+        match_len: usize,
+    );
+    /// The literals `data[start..]` at the end of the block
+    fn literals(&mut self, data: &[u8], start: usize);
+}
+
+struct CallbackSink<F>(F);
+
+impl<F: for<'a> FnMut(Sequence<'a>)> SequenceSink for CallbackSink<F> {
+    #[inline(always)]
+    fn sequence(
+        &mut self,
+        data: &[u8],
+        literals_start: usize,
+        literals_end: usize,
+        offset: usize,
+        match_len: usize,
+    ) {
+        (self.0)(Sequence::Triple {
+            literals: &data[literals_start..literals_end],
+            offset,
+            match_len,
+        });
+    }
+
+    #[inline(always)]
+    fn literals(&mut self, data: &[u8], start: usize) {
+        (self.0)(Sequence::Literals {
+            literals: &data[start..],
+        });
+    }
+}
+
+impl SequenceSink for BlockSequences {
+    #[inline(always)]
+    fn sequence(
+        &mut self,
+        data: &[u8],
+        literals_start: usize,
+        literals_end: usize,
+        offset: usize,
+        match_len: usize,
+    ) {
+        self.push_sequence(data, literals_start, literals_end, offset, match_len);
+    }
+
+    #[inline(always)]
+    fn literals(&mut self, data: &[u8], start: usize) {
+        self.push_literals(data, start, data.len());
     }
 }
 

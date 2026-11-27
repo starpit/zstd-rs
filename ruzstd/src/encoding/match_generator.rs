@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use super::hash_matcher::{HashMatcher, Strategy};
+use super::BlockSequences;
 use super::CompressionLevel;
 use super::Matcher;
 use super::Sequence;
@@ -72,5 +73,9 @@ impl Matcher for MatchGeneratorDriver {
 
     fn skip_matching(&mut self) {
         self.matcher.skip_matching();
+    }
+
+    fn start_matching_into(&mut self, sequences: &mut BlockSequences) {
+        self.matcher.start_matching_into(sequences);
     }
 }
