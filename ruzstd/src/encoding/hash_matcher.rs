@@ -116,6 +116,12 @@ const HASH_READ_SIZE: usize = 8;
 /// about `1 / (COMPACTION_FACTOR - 1)` times.
 const COMPACTION_FACTOR: usize = 2;
 
+/// How much the history buffer holds before it is compacted: at least [`COMPACTION_FACTOR`]
+/// windows, and at least 2 MiB so small windows aren't moved too often either
+fn buffer_size(window_size: usize) -> usize {
+    usize::max(COMPACTION_FACTOR * window_size, 2 << 20)
+}
+
 pub(crate) struct HashMatcher {
     strategy: Strategy,
     /// The data in the window, followed by the block that is currently compressed and input that
@@ -217,7 +223,7 @@ impl HashMatcher {
     /// Room for at least `min_len` more bytes of input after the data
     pub(crate) fn spare(&mut self, min_len: usize) -> &mut [u8] {
         let window_size = self.window_size();
-        if self.filled + min_len > COMPACTION_FACTOR * window_size {
+        if self.filled + min_len > buffer_size(window_size) {
             // Drop what the next block can't refer to anymore. Moving the data to the front is
             // only done once the buffer holds about twice the window, so each byte moves about once.
             let drop = self.block_end.saturating_sub(window_size);
@@ -998,7 +1004,7 @@ mod tests {
         let first = random(block_size);
         let mut blocks = vec![first.clone()];
         // Enough data to push `first` out of the window and to force at least one compaction
-        for _ in 0..COMPACTION_FACTOR * window_size / block_size + 1 {
+        for _ in 0..buffer_size(window_size) / block_size + 1 {
             blocks.push(random(block_size));
         }
         // A copy of a recent block must be found again, the copy of `first` must not
@@ -1031,7 +1037,7 @@ mod tests {
                 assert!(matched < 64, "{:?}: match beyond the window", strategy);
             }
         }
-        assert!(matcher.filled <= COMPACTION_FACTOR * window_size);
+        assert!(matcher.filled <= buffer_size(window_size));
         assert!(total > matcher.filled, "history was never compacted");
     }
 }
