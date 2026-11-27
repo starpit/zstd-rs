@@ -48,6 +48,106 @@
     <figure class="card wide" id="chart-decode"></figure>
   </section>
 
+  <section class="notes" id="decode-status">
+    <h2>Decoding: where it stands</h2>
+    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>. The decode chart above
+      and the commit charts below come from the last run of the suite, which predates most of
+      the decode commits. Until the suite runs again, the numbers below are the newest.</p>
+
+    <div class="card wide">
+      <p><strong>Decoding Silesia is at 0.88–1.04× libzstd's speed</strong>, up from about 0.6×
+        before the decode work. 10 of the 24 file and level pairs are at 0.97× or better.</p>
+      <table>
+        <caption class="chart-subtitle">Decoding speed in MB/s (best iteration), ruzstd
+          <code>decode_all_to_vec</code> and libzstd, frames made by the <code>zstd</code> CLI</caption>
+        <thead>
+          <tr><th>File</th><th>-1 ruzstd</th><th>-1 libzstd</th><th>-1 ratio</th>
+            <th>-3 ruzstd</th><th>-3 libzstd</th><th>-3 ratio</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>dickens</td><td>1662</td><td>1756</td><td>0.95</td><td>1366</td><td>1379</td><td>0.99</td></tr>
+          <tr><td>mozilla</td><td>1584</td><td>1604</td><td>0.99</td><td>1511</td><td>1520</td><td>0.99</td></tr>
+          <tr><td>mr</td><td>1624</td><td>1784</td><td>0.91</td><td>1512</td><td>1521</td><td>0.99</td></tr>
+          <tr><td>nci</td><td>3101</td><td>2998</td><td>1.03</td><td>3030</td><td>2912</td><td>1.04</td></tr>
+          <tr><td>ooffice</td><td>1307</td><td>1416</td><td>0.92</td><td>1300</td><td>1274</td><td>1.02</td></tr>
+          <tr><td>osdb</td><td>1893</td><td>2012</td><td>0.94</td><td>1853</td><td>2001</td><td>0.93</td></tr>
+          <tr><td>reymont</td><td>1639</td><td>1750</td><td>0.94</td><td>1577</td><td>1625</td><td>0.97</td></tr>
+          <tr><td>samba</td><td>2148</td><td>2334</td><td>0.92</td><td>2066</td><td>2209</td><td>0.94</td></tr>
+          <tr><td>sao</td><td>1338</td><td>1408</td><td>0.95</td><td>1038</td><td>1186</td><td>0.88</td></tr>
+          <tr><td>webster</td><td>1688</td><td>1811</td><td>0.93</td><td>1463</td><td>1530</td><td>0.96</td></tr>
+          <tr><td>x-ray</td><td>1505</td><td>1492</td><td>1.01</td><td>1150</td><td>1151</td><td>1.00</td></tr>
+          <tr><td>xml</td><td>2834</td><td>3071</td><td>0.92</td><td>2827</td><td>3052</td><td>0.93</td></tr>
+        </tbody>
+      </table>
+      <p class="chart-subtitle">How: Apple M5. Each file is decoded 15 times per round, three
+        rounds interleaved with libzstd (<code>zstd::bulk::Decompressor</code>), best iteration
+        kept. Other builds were running (load average about 23 on 10 cores), so treat each
+        ratio as ±2%. Measured in CPU cycles of the process, which load doesn't affect, the gap
+        on the worst files is 10–15%.</p>
+    </div>
+
+    <h3>What got it there</h3>
+    <p class="lede">All are in the commit list below. Each is modeled on what libzstd does:</p>
+    <ul>
+      <li><strong>Writing straight into the output.</strong> <code>decode_all_to_vec</code>
+        decodes into the Vec's spare capacity instead of a ring buffer. Sequences are executed
+        into it with copies that may overrun their end: 16 bytes, then 32 at a time.
+        Repeat offsets are resolved without branches.</li>
+      <li><strong>Sequences from libzstd-style tables</strong>
+        (<code>ZSTD_seqSymbol</code>), with one refill per sequence and the bit reader kept in
+        registers. The refills in the unrolled loop skip bounds checks; the reader's invariant
+        is documented and the functions are <code>unsafe fn</code>s.</li>
+      <li><strong>Huffman literals like <code>HUF_decompress4X1</code> and <code>4X2</code>.</strong>
+        Four interleaved streams with two values per stream, and table entries read as words.
+        Two symbols per lookup where the codes are short enough (chosen from the code
+        lengths). Tables are built like <code>HUF_readDTableX1</code>.</li>
+      <li><strong>FSE tables</strong> built like <code>FSE_buildDTable</code>, using its fast
+        spread.</li>
+      <li><strong>Less copying and hashing.</strong> Compressed blocks of a slice are read in
+        place instead of copied. The checksum hash is only computed for frames that have a
+        checksum.</li>
+    </ul>
+
+    <h3>What is left</h3>
+    <ul>
+      <li><strong>The sequence loop runs out of registers.</strong> Per sequence it is about as
+        long as libzstd's, but we run about 25% more instructions overall. Part of the excess is
+        values written to memory and read back. Closing that means restructuring the loop so
+        fewer values are live at once. That might gain about 5%, or nothing. It is the gap on
+        samba, xml, mr <code>-1</code>, osdb and sao <code>-3</code>.</li>
+      <li><strong>Huffman weights</strong> are still decoded one symbol at a time through the
+        checked bit reader. That is 1–2% on files with a new table in every block, like sao.</li>
+      <li><strong>Only the slice APIs write straight into the output.</strong>
+        <code>StreamingDecoder</code> and <code>decode_blocks</code> with a reader still decode
+        through the ring buffer. They get the table and Huffman gains, but not the direct
+        writes. This is the biggest remaining gap for those APIs.</li>
+    </ul>
+
+    <h3>Tried, no gain</h3>
+    <ul>
+      <li>Holding the sequence executor by value in the loop, with the error paths taking plain
+        values, so its state could live in registers. It was slower in three attempts: it
+        needs more registers than there are, and spills more than the borrowed version.</li>
+      <li><code>core::hint::select_unpredictable</code> for the repeat offsets: no change. It
+        would also need Rust 1.88; the minimum is 1.87.</li>
+      <li>One allocation for the three sequence tables, saving two pointers in the loop: 1% fewer
+        instructions, no measurable change in speed.</li>
+    </ul>
+
+    <h3>To know before merging</h3>
+    <ul>
+      <li><code>FrameDecoder::get_calculated_checksum()</code> now returns <code>None</code> for
+        frames without a checksum, because their data isn't hashed anymore
+        (<code>3ecd0a7</code>). That commit can be dropped on its own.</li>
+      <li>The decoder doesn't compare the checksum with the data; libzstd fails on a mismatch.
+        That was so before this work.</li>
+      <li>Checks on every commit: the test suite, the no_std build, and corruption stress runs.
+        The last run flipped bits in 9,600 frames made by libzstd and ruzstd and decoded them
+        with <code>decode_all_to_vec</code>, <code>decode_all</code> and
+        <code>StreamingDecoder</code>. Nothing panicked, and the three agreed on every frame.</li>
+    </ul>
+  </section>
+
   <section>
     <h2>Commit by commit</h2>
     <p class="lede" id="stack-lede"></p>
