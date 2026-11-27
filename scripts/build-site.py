@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Builds site/data.json from bench-data/ and the git history of the commit stack.
+
+    scripts/build-site.py [BASE [TIP]]      (defaults: master and HEAD)
+
+The site (site/index.html) reads data.json. Raw result files are copied to site/raw/ so they
+can be downloaded. Email addresses are removed from commit metadata.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
+BENCH = REPO / "bench-data"
+SITE = REPO / "site"
+EMAIL = re.compile(r"\s*<[^<>@\s]+@[^<>\s]+>")
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(REPO), *args], text=True)
+
+
+def commit_info(commit):
+    fields = git("log", "-1", "--format=%H%x00%h%x00%an%x00%aI%x00%s%x00%b", commit).split("\x00")
+    full, short, author, date, subject, body = fields
+    stat = git("show", "--shortstat", "--format=", commit).strip()
+    numbers = {k: int(v) for v, k in re.findall(r"(\d+) (file|insertion|deletion)", stat)}
+    files = [line for line in git("show", "--name-only", "--format=", commit).splitlines() if line]
+    return {
+        "commit": full,
+        "short": short,
+        "author": author,
+        "date": date,
+        "subject": subject,
+        "body": EMAIL.sub("", body).strip(),
+        "files": files,
+        "files_changed": numbers.get("file", 0),
+        "insertions": numbers.get("insertion", 0),
+        "deletions": numbers.get("deletion", 0),
+    }
+
+
+def compact(result_file):
+    """The parts of a result file the site needs"""
+    data = json.loads(result_file.read_text())
+    results = []
+    for r in data["results"]:
+        entry = {k: r[k] for k in ("input", "implementation", "operation", "level", "threads", "status")}
+        for key in ("frame", "compressed_bytes", "mb_per_s_median", "mb_per_s_best",
+                    "instructions_per_byte", "cycles_per_byte"):
+            if key in r:
+                entry[key] = r[key]
+        results.append(entry)
+    meta = {k: data[k] for k in ("kind", "profile", "timestamp", "commit", "dirty", "subject",
+                                 "machine", "rustc", "threads", "counters", "inputs")}
+    return {**meta, "results": results}
+
+
+def main():
+    base = sys.argv[1] if len(sys.argv) > 1 else "master"
+    tip = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
+    commits = [git("rev-parse", base).strip()] + git("rev-list", "--reverse", f"{base}..{tip}").split()
+    stack = [commit_info(c) for c in commits]
+
+    if (SITE / "raw").exists():
+        shutil.rmtree(SITE / "raw")
+    machines = {}
+    for machine_dir in sorted(p for p in BENCH.iterdir() if p.is_dir() and p.name != "corpus"):
+        runs, stack_runs = [], {}
+        for kind in ("runs", "stack"):
+            for f in sorted((machine_dir / kind).glob("*.json")):
+                result = compact(f)
+                target = SITE / "raw" / machine_dir.name / kind / f.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(f, target)
+                result["file"] = str(target.relative_to(SITE))
+                if kind == "runs":
+                    runs.append(result)
+                else:
+                    stack_runs[result["commit"]] = result
+        if not runs and not stack_runs:
+            continue
+        info = (runs or list(stack_runs.values()))[-1]["machine"]
+        machines[machine_dir.name] = {
+            "machine": info,
+            # The newest full run, preferring a clean checkout
+            "latest": max(runs, key=lambda r: (r["profile"] == "full", not r["dirty"], r["timestamp"]), default=None),
+            "stack": [stack_runs.get(c["commit"]) for c in stack],
+        }
+
+    data = {
+        # Links commits to GitHub if set, e.g. SITE_REPO_URL=https://github.com/<owner>/zstd-rs
+        "repo_url": os.environ.get("SITE_REPO_URL"),
+        "base": base,
+        "tip": git("rev-parse", "--abbrev-ref", tip).strip(),
+        "commits": stack,
+        "machines": machines,
+    }
+    (SITE / "data.json").write_text(json.dumps(data, separators=(",", ":")))
+    print(f"site/data.json: {len(stack)} commits, machines: {', '.join(machines) or 'none'}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ruzstd performance</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="viz-root">
+<header>
+  <div class="title-row">
+    <h1>ruzstd performance</h1>
+    <button id="theme" type="button" aria-label="Switch between light and dark mode">Dark</button>
+  </div>
+  <p class="subtitle" id="subtitle">Loading the benchmark data…</p>
+</header>
+
+<div class="filters" role="group" aria-label="Filters">
+  <label>Machine <select id="machine"></select></label>
+  <label>Input <select id="input"></select></label>
+  <label>Commit chart metric <select id="metric">
+    <option value="instructions_per_byte">Instructions per byte</option>
+    <option value="cycles_per_byte">Cycles per byte</option>
+    <option value="mb_per_s_median">Speed (MB/s, median)</option>
+    <option value="ratio">Compressed size (% of input)</option>
+  </select></label>
+</div>
+
+<main>
+  <section class="kpis" id="kpis" aria-label="Headline numbers"></section>
+
+  <section>
+    <h2>Compression against libzstd</h2>
+    <p class="lede">Each ruzstd level next to the libzstd level it is modeled on: <code>Fastest</code>
+      / 1, <code>Default</code> / 3, <code>Better</code> / 7, <code>Best</code> / 11. From the newest
+      full run of the suite on this machine.</p>
+    <div class="grid">
+      <figure class="card" id="chart-size"></figure>
+      <figure class="card" id="chart-speed"></figure>
+      <figure class="card" id="chart-speed-mt"></figure>
+    </div>
+  </section>
+
+  <section>
+    <h2>Decompression</h2>
+    <p class="lede">Decoding frames made by libzstd and by ruzstd, with ruzstd's
+      <code>FrameDecoder::decode_all_to_vec</code> and with libzstd.</p>
+    <figure class="card wide" id="chart-decode"></figure>
+  </section>
+
+  <section>
+    <h2>Commit by commit</h2>
+    <p class="lede" id="stack-lede"></p>
+    <figure class="card wide" id="chart-stack-compress"></figure>
+    <figure class="card wide" id="chart-stack-decode"></figure>
+    <h3>The commits</h3>
+    <ol class="commits" id="commits"></ol>
+  </section>
+
+  <section>
+    <h2>How this was measured</h2>
+    <div id="method"></div>
+  </section>
+</main>
+
+<div class="tooltip" id="tooltip" role="status" aria-live="polite" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
