@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 use crate::{
     bit_io::BitWriter,
     blocks::sequence_section::{MAX_LITERAL_LENGTH_CODE, MAX_MATCH_LENGTH_CODE, MAX_OFFSET_CODE},
-    decoding::sequence_execution::do_offset_history,
     encoding::frame_compressor::CompressState,
     encoding::{BlockSequences, Matcher},
     fse::fse_encoder::{default_ll_table, default_ml_table, default_of_table, FSETable},
@@ -148,25 +147,59 @@ const OF_MAX_LOG: u8 = 8;
 
 /// Find the offset value (one of the three repeat codes or `offset + 3`) that the decoder
 /// resolves to `offset`, and update `offset_hist` exactly like the decoder will.
+///
+/// Whether an offset repeats depends on the data, so this is written with selects instead of
+/// branches that would often be mispredicted.
+#[inline(always)]
 fn encode_offset_value(offset: u32, lit_len: u32, offset_hist: &mut [u32; 3]) -> u32 {
+    let [first, second, third] = *offset_hist;
+    let has_literals = lit_len > 0;
     // With zero literals the repeat codes are shifted by one, see RFC 8878 section 3.1.1.5
-    let repeat_code = if lit_len > 0 {
-        offset_hist
-            .iter()
-            .position(|&recent| recent == offset)
-            .map(|idx| idx as u32 + 1)
-    } else if offset == offset_hist[1] {
-        Some(1)
-    } else if offset == offset_hist[2] {
-        Some(2)
-    } else if offset == offset_hist[0].saturating_sub(1) {
-        Some(3)
+    let (candidate_1, candidate_2, candidate_3) = if has_literals {
+        (first, second, third)
     } else {
-        None
+        (second, third, first.wrapping_sub(1))
     };
-    let offset_value = repeat_code.unwrap_or(offset + 3);
-    let resolved = do_offset_history(offset_value, lit_len, offset_hist);
-    debug_assert_eq!(resolved, offset);
+    let repeat_code = if offset == candidate_1 {
+        1
+    } else if offset == candidate_2 {
+        2
+    } else if offset == candidate_3 {
+        3
+    } else {
+        0
+    };
+    let offset_value = if repeat_code == 0 {
+        offset + 3
+    } else {
+        repeat_code
+    };
+
+    // The offset always becomes the most recent one. The others move back, unless the offset
+    // was already among them: then the ones before it move back.
+    let unchanged = has_literals && repeat_code == 1;
+    let keeps_third = (has_literals && repeat_code == 2) || (!has_literals && repeat_code == 1);
+    let new_hist = [
+        offset,
+        if unchanged { second } else { first },
+        if unchanged || keeps_third {
+            third
+        } else {
+            second
+        },
+    ];
+    #[cfg(debug_assertions)]
+    {
+        let mut decoder_hist = *offset_hist;
+        let resolved = crate::decoding::sequence_execution::do_offset_history(
+            offset_value,
+            lit_len,
+            &mut decoder_hist,
+        );
+        assert_eq!(resolved, offset);
+        assert_eq!(decoder_hist, new_hist);
+    }
+    *offset_hist = new_hist;
     offset_value
 }
 
@@ -745,6 +778,7 @@ fn compress_literals(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoding::sequence_execution::do_offset_history;
 
     #[test]
     fn length_codes_match_the_reference() {
