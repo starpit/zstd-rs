@@ -161,75 +161,154 @@ fn reused_compressor_produces_the_same_output_as_a_new_one() {
 }
 
 /// A matcher that only implements the required methods of [`crate::encoding::Matcher`]
-/// (so it uses the default `start_matching_into`) and hands out literals from its own buffer
-#[test]
-fn custom_matcher_with_default_methods_roundtrips() {
-    use crate::encoding::{MatchGeneratorDriver, Matcher, Sequence};
+/// (so it uses the default `start_matching_into` and has no input buffer) and hands out
+/// literals from its own buffer
+struct CallbackOnlyMatcher {
+    inner: crate::encoding::MatchGeneratorDriver,
+    own_literals: Vec<u8>,
+}
 
-    /// Copies every sequence of the built in matcher, literals into a buffer of its own
-    struct Wrapper {
-        inner: MatchGeneratorDriver,
-        own_literals: Vec<u8>,
+impl CallbackOnlyMatcher {
+    fn new() -> Self {
+        Self {
+            inner: crate::encoding::MatchGeneratorDriver::new(128 * 1024),
+            own_literals: Vec::new(),
+        }
     }
-    impl Matcher for Wrapper {
-        fn get_next_space(&mut self) -> Vec<u8> {
-            self.inner.get_next_space()
-        }
-        fn get_last_space(&mut self) -> &[u8] {
-            self.inner.get_last_space()
-        }
-        fn commit_space(&mut self, space: Vec<u8>) {
-            self.inner.commit_space(space)
-        }
-        fn skip_matching(&mut self) {
-            self.inner.skip_matching()
-        }
-        fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
-            let own_literals = &mut self.own_literals;
-            self.inner.start_matching(|seq| {
-                own_literals.clear();
-                match seq {
-                    Sequence::Literals { literals } => {
-                        own_literals.extend_from_slice(literals);
-                        handle_sequence(Sequence::Literals {
-                            literals: own_literals,
-                        })
-                    }
-                    Sequence::Triple {
-                        literals,
+}
+
+impl crate::encoding::Matcher for CallbackOnlyMatcher {
+    fn get_next_space(&mut self) -> Vec<u8> {
+        self.inner.get_next_space()
+    }
+    fn get_last_space(&mut self) -> &[u8] {
+        self.inner.get_last_space()
+    }
+    fn commit_space(&mut self, space: Vec<u8>) {
+        self.inner.commit_space(space)
+    }
+    fn skip_matching(&mut self) {
+        self.inner.skip_matching()
+    }
+    fn start_matching(
+        &mut self,
+        mut handle_sequence: impl for<'a> FnMut(crate::encoding::Sequence<'a>),
+    ) {
+        use crate::encoding::Sequence;
+        let own_literals = &mut self.own_literals;
+        self.inner.start_matching(|seq| {
+            own_literals.clear();
+            match seq {
+                Sequence::Literals { literals } => {
+                    own_literals.extend_from_slice(literals);
+                    handle_sequence(Sequence::Literals {
+                        literals: own_literals,
+                    })
+                }
+                Sequence::Triple {
+                    literals,
+                    offset,
+                    match_len,
+                } => {
+                    own_literals.extend_from_slice(literals);
+                    handle_sequence(Sequence::Triple {
+                        literals: own_literals,
                         offset,
                         match_len,
-                    } => {
-                        own_literals.extend_from_slice(literals);
-                        handle_sequence(Sequence::Triple {
-                            literals: own_literals,
-                            offset,
-                            match_len,
-                        })
-                    }
+                    })
                 }
-            })
-        }
-        fn reset(&mut self, level: CompressionLevel) {
-            self.inner.reset(level)
-        }
-        fn window_size(&self) -> u64 {
-            self.inner.window_size()
-        }
+            }
+        })
     }
+    fn reset(&mut self, level: CompressionLevel) {
+        self.inner.reset(level)
+    }
+    fn window_size(&self) -> u64 {
+        self.inner.window_size()
+    }
+}
 
-    let data = text_like(500_000);
-    let matcher = Wrapper {
-        inner: MatchGeneratorDriver::new(128 * 1024),
-        own_literals: Vec::new(),
-    };
-    let mut compressor = FrameCompressor::new_with_matcher(matcher, CompressionLevel::Default);
-    compressor.set_source(data.as_slice());
+fn compress_with<M: crate::encoding::Matcher>(
+    matcher: M,
+    data: &[u8],
+    level: CompressionLevel,
+) -> Vec<u8> {
+    let mut compressor = FrameCompressor::new_with_matcher(matcher, level);
+    compressor.set_source(data);
     compressor.set_drain(Vec::new());
     compressor.compress();
-    let compressed = compressor.take_drain().unwrap();
-    assert_eq!(
-        compressed,
-        compress_to_vec(data.as_slice(), CompressionLevel::Default)
-    );
+    compressor.take_drain().unwrap()
+}
+
+/// Text alternating with data that compresses, but has completely different statistics,
+/// in pieces that don't line up with blocks
+fn mixed(rounds: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    for round in 0..rounds {
+        data.extend(text_like(50_000 + round * 3_000));
+        // Bytes from a small set of high values, without repetitions to match
+        data.extend(
+            xorshift(40_000, round as u64 + 1)
+                .into_iter()
+                .map(|byte| 0xF0 | (byte & 0x0F)),
+        );
+    }
+    data
+}
+
+#[test]
+fn matchers_with_default_methods_roundtrip() {
+    for level in [CompressionLevel::Fastest, CompressionLevel::Default] {
+        for data in [text_like(500_000), mixed(10)] {
+            let compressed = compress_with(CallbackOnlyMatcher::new(), &data, level);
+            let mut decoded = Vec::with_capacity(data.len());
+            crate::decoding::FrameDecoder::new()
+                .decode_all_to_vec(&compressed, &mut decoded)
+                .unwrap();
+            assert!(decoded == data);
+        }
+        // Without blocks being split, the output is the same as with the built in matcher
+        let data = text_like(500_000);
+        assert_eq!(
+            compress_with(CallbackOnlyMatcher::new(), &data, level),
+            compress_to_vec(data.as_slice(), level)
+        );
+    }
+}
+
+#[test]
+fn blocks_are_split_where_the_data_changes() {
+    extern crate std;
+    // The decodecorpus files mix data with very different statistics, which is where splitting helps
+    let mut data = Vec::new();
+    for idx in 0..20 {
+        if let Ok(file) = std::fs::read(std::format!("./decodecorpus_files/z{:06}", idx)) {
+            data.extend(file);
+        }
+    }
+    assert!(data.len() > 1_000_000);
+    for level in [CompressionLevel::Fastest, CompressionLevel::Default] {
+        // A matcher without an input buffer can't look ahead, so its blocks aren't split
+        let unsplit = compress_with(CallbackOnlyMatcher::new(), &data, level);
+        let split = assert_roundtrip_level(&data, level);
+        assert!(
+            split.len() < unsplit.len(),
+            "{:?}: {} >= {}",
+            level,
+            split.len(),
+            unsplit.len()
+        );
+    }
+}
+
+fn assert_roundtrip_level(data: &[u8], level: CompressionLevel) -> Vec<u8> {
+    let compressed = compress_to_vec(data, level);
+    let mut decoded = Vec::with_capacity(data.len());
+    crate::decoding::FrameDecoder::new()
+        .decode_all_to_vec(&compressed, &mut decoded)
+        .unwrap();
+    assert!(decoded == data, "ruzstd decoded something else");
+    let decoded = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+    assert!(decoded == data, "zstd decoded something else");
+    compressed
 }

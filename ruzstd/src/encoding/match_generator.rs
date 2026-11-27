@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use super::hash_matcher::{HashMatcher, Strategy};
 use super::BlockSequences;
 use super::CompressionLevel;
+use super::InputBuffer;
 use super::Matcher;
 use super::Sequence;
 
@@ -77,5 +78,27 @@ impl Matcher for MatchGeneratorDriver {
 
     fn start_matching_into(&mut self, sequences: &mut BlockSequences) {
         self.matcher.start_matching_into(sequences);
+    }
+
+    fn input_buffer(&mut self) -> Option<&mut dyn InputBuffer> {
+        Some(&mut self.matcher)
+    }
+}
+
+impl InputBuffer for HashMatcher {
+    fn spare(&mut self, min_len: usize) -> &mut [u8] {
+        HashMatcher::spare(self, min_len)
+    }
+
+    fn fill(&mut self, len: usize) {
+        HashMatcher::fill(self, len)
+    }
+
+    fn pending(&self) -> &[u8] {
+        HashMatcher::pending(self)
+    }
+
+    fn commit(&mut self, len: usize) {
+        HashMatcher::commit(self, len)
     }
 }

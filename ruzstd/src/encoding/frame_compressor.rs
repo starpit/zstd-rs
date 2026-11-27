@@ -9,10 +9,16 @@ use twox_hash::XxHash64;
 use core::hash::Hasher;
 
 use super::{
-    block_header::BlockHeader, blocks::FseTables, frame_header::FrameHeader, levels::*,
-    match_generator::MatchGeneratorDriver, CompressionLevel, Matcher,
+    block_header::BlockHeader,
+    block_splitter::{split_point, SplitLevel, SPLIT_BLOCK_SIZE},
+    blocks::FseTables,
+    frame_header::FrameHeader,
+    levels::*,
+    match_generator::MatchGeneratorDriver,
+    CompressionLevel, Matcher,
 };
 
+use crate::common::MAX_BLOCK_SIZE;
 use crate::io::{Read, Write};
 
 /// An interface for compressing arbitrary data with the ZStandard compression algorithm.
@@ -143,30 +149,72 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             window_size: Some(self.state.matcher.window_size()),
         };
         header.serialize(output);
+        let mut source_done = false;
+        // How many bytes the compressed blocks saved so far. Like the reference implementation,
+        // blocks are only split once compression has proven to save something.
+        let mut savings: i64 = 0;
+        let split_level = match self.compression_level {
+            CompressionLevel::Fastest => Some(SplitLevel::Borders),
+            CompressionLevel::Default => Some(SplitLevel::Chunks),
+            _ => None,
+        };
+        const MAX_BLOCK: usize = MAX_BLOCK_SIZE as usize;
         // Now compress block by block
         loop {
-            // Read a single block's worth of uncompressed data from the input
-            let mut uncompressed_data = self.state.matcher.get_next_space();
-            let mut read_bytes = 0;
-            let last_block;
-            'read_loop: loop {
-                let new_bytes = source.read(&mut uncompressed_data[read_bytes..]).unwrap();
-                if new_bytes == 0 {
-                    last_block = true;
-                    break 'read_loop;
-                }
-                read_bytes += new_bytes;
-                if read_bytes == uncompressed_data.len() {
-                    last_block = false;
-                    break 'read_loop;
-                }
-            }
-            uncompressed_data.resize(read_bytes, 0);
-            // As we read, hash that data too
-            #[cfg(feature = "hash")]
-            self.hasher.write(&uncompressed_data);
+            // The block's length, whether it's the last one, and the space holding it
+            // if the matcher doesn't provide an input buffer
+            let (block_len, last_block, space) =
+                if let Some(input) = self.state.matcher.input_buffer() {
+                    // Keep a full block of input read ahead, so the block can be split
+                    while !source_done && input.pending().len() < MAX_BLOCK {
+                        let wanted = MAX_BLOCK - input.pending().len();
+                        let spare = &mut input.spare(wanted)[..wanted];
+                        let new_bytes = source.read(spare).unwrap();
+                        if new_bytes == 0 {
+                            source_done = true;
+                            break;
+                        }
+                        // As we read, hash that data too
+                        #[cfg(feature = "hash")]
+                        self.hasher.write(&spare[..new_bytes]);
+                        input.fill(new_bytes);
+                    }
+                    let pending = input.pending();
+                    let mut block_len = pending.len().min(MAX_BLOCK);
+                    if let Some(level) = split_level {
+                        if block_len == SPLIT_BLOCK_SIZE && savings >= 3 {
+                            block_len = split_point(&pending[..block_len], level);
+                        }
+                    }
+                    let last_block = source_done && block_len == pending.len();
+                    input.commit(block_len);
+                    (block_len, last_block, None)
+                } else {
+                    // Read a single block's worth of uncompressed data from the input
+                    let mut uncompressed_data = self.state.matcher.get_next_space();
+                    let mut read_bytes = 0;
+                    let last_block;
+                    'read_loop: loop {
+                        let new_bytes = source.read(&mut uncompressed_data[read_bytes..]).unwrap();
+                        if new_bytes == 0 {
+                            last_block = true;
+                            break 'read_loop;
+                        }
+                        read_bytes += new_bytes;
+                        if read_bytes == uncompressed_data.len() {
+                            last_block = false;
+                            break 'read_loop;
+                        }
+                    }
+                    uncompressed_data.resize(read_bytes, 0);
+                    // As we read, hash that data too
+                    #[cfg(feature = "hash")]
+                    self.hasher.write(&uncompressed_data);
+                    (read_bytes, last_block, Some(uncompressed_data))
+                };
+
             // Special handling is needed for compression of a totally empty file (why you'd want to do that, I don't know)
-            if uncompressed_data.is_empty() {
+            if block_len == 0 {
                 let header = BlockHeader {
                     last_block: true,
                     block_type: crate::blocks::block::BlockType::Raw,
@@ -179,24 +227,33 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
                 break;
             }
 
+            // The frame header (written before the first block) doesn't count for the savings
+            let output_before = output.len();
             match self.compression_level {
                 CompressionLevel::Uncompressed => {
                     let header = BlockHeader {
                         last_block,
                         block_type: crate::blocks::block::BlockType::Raw,
-                        block_size: read_bytes.try_into().unwrap(),
+                        block_size: block_len.try_into().unwrap(),
                     };
                     // Write the header, then the block
                     header.serialize(output);
-                    output.extend_from_slice(&uncompressed_data);
+                    match &space {
+                        Some(space) => output.extend_from_slice(space),
+                        None => output.extend_from_slice(self.state.matcher.get_last_space()),
+                    }
                 }
                 CompressionLevel::Fastest | CompressionLevel::Default => {
-                    compress_matched(&mut self.state, last_block, uncompressed_data, output)
+                    if let Some(space) = space {
+                        self.state.matcher.commit_space(space);
+                    }
+                    compress_matched(&mut self.state, last_block, output)
                 }
                 CompressionLevel::Better | CompressionLevel::Best => {
                     unimplemented!();
                 }
             }
+            savings += block_len as i64 - (output.len() - output_before) as i64;
             drain.write_all(output).unwrap();
             output.clear();
             if last_block {

@@ -16,21 +16,20 @@ use alloc::vec::Vec;
 ///   the start of this block
 /// - `last_block`: Whether or not this block is going to be the last block in the frame
 ///   (needed because this info is written into the block header)
-/// - `uncompressed_data`: A block's worth of uncompressed data, taken from the
-///   larger input
-/// - `output`: As `uncompressed_data` is compressed, it's appended to `output`.
+///
+/// The block must already be committed to the matcher (see [`Matcher::get_last_space`]).
+/// - `output`: As the block is compressed, it's appended to `output`.
 #[inline]
 pub fn compress_matched<M: Matcher>(
     state: &mut CompressState<M>,
     last_block: bool,
-    uncompressed_data: Vec<u8>,
     output: &mut Vec<u8>,
 ) {
-    let block_size = uncompressed_data.len() as u32;
+    let block = state.matcher.get_last_space();
+    let block_size = block.len() as u32;
     // First check to see if run length encoding can be used for the entire block
-    if uncompressed_data.iter().all(|x| uncompressed_data[0].eq(x)) {
-        let rle_byte = uncompressed_data[0];
-        state.matcher.commit_space(uncompressed_data);
+    if block.iter().all(|x| block[0].eq(x)) {
+        let rle_byte = block[0];
         state.matcher.skip_matching();
         let header = BlockHeader {
             last_block,
@@ -44,7 +43,6 @@ pub fn compress_matched<M: Matcher>(
         // Compress as a standard compressed block, directly behind a placeholder for the header
         let header_pos = output.len();
         output.extend_from_slice(&[0; 3]);
-        state.matcher.commit_space(uncompressed_data);
         let state_update = compress_block(state, output);
         let compressed_size = output.len() - header_pos - 3;
         // If compression does not shrink the block, store it raw instead.

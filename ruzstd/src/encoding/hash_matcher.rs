@@ -71,10 +71,15 @@ const COMPACTION_FACTOR: usize = 2;
 
 pub(crate) struct HashMatcher {
     strategy: Strategy,
-    /// The data in the window, followed by the block that is currently compressed
+    /// The data in the window, followed by the block that is currently compressed and input that
+    /// was read ahead (`block_end..filled`). Bytes after `filled` are just buffer space.
     history: Vec<u8>,
     /// Where the current block starts in `history`
     block_start: usize,
+    /// Where the current block ends in `history`
+    block_end: usize,
+    /// How much of `history` holds data
+    filled: usize,
     /// Maps the hash of the first [`Params::HASH_LEN`] bytes at a position to the last position
     /// (in `history`) with that hash. These are just hints and have to be checked against the data.
     table: Vec<u32>,
@@ -92,6 +97,8 @@ impl HashMatcher {
             strategy: Strategy::Fast,
             history: Vec::new(),
             block_start: 0,
+            block_end: 0,
+            filled: 0,
             // Allocated on reset so only the tables that are needed are allocated
             table: Vec::new(),
             long_table: Vec::new(),
@@ -113,8 +120,9 @@ impl HashMatcher {
             Strategy::Fast => (FastParams::HASH_LOG, FastParams::LONG_HASH_LOG),
             Strategy::DoubleFast => (DoubleFastParams::HASH_LOG, DoubleFastParams::LONG_HASH_LOG),
         };
-        self.history.clear();
         self.block_start = 0;
+        self.block_end = 0;
+        self.filled = 0;
         self.table.clear();
         self.table.resize(1 << hash_log, 0);
         self.long_table.clear();
@@ -124,27 +132,64 @@ impl HashMatcher {
         self.recent_offsets = [1, 4];
     }
 
-    /// The block that was last added with [`HashMatcher::add_block`]
+    /// The block that was last committed
     pub(crate) fn current_block(&self) -> &[u8] {
-        &self.history[self.block_start..]
+        &self.history[self.block_start..self.block_end]
     }
 
     /// Appends the next block to the history. It is matched by the next call to
     /// [`HashMatcher::start_matching`] or [`HashMatcher::skip_matching`].
     pub(crate) fn add_block(&mut self, block: &[u8]) {
         assert!(block.len() <= MAX_BLOCK_SIZE as usize);
+        assert!(self.pending().is_empty());
+        self.spare(block.len())[..block.len()].copy_from_slice(block);
+        self.fill(block.len());
+        self.commit(block.len());
+    }
+
+    /// Room for at least `min_len` more bytes of input after the data
+    pub(crate) fn spare(&mut self, min_len: usize) -> &mut [u8] {
         let window_size = self.window_size();
-        if self.history.len() + block.len() > COMPACTION_FACTOR * window_size {
-            let drop = self.history.len() - window_size;
-            self.history.drain(..drop);
-            // Positions before the new start of the history saturate to 0, which is a valid
-            // (if mostly useless) hint.
-            for pos in self.table.iter_mut().chain(self.long_table.iter_mut()) {
-                *pos = pos.saturating_sub(drop as u32);
+        if self.filled + min_len > COMPACTION_FACTOR * window_size {
+            // Drop what the next block can't refer to anymore. Moving the data to the front is
+            // only done once the buffer holds about twice the window, so each byte moves about once.
+            let drop = self.block_end.saturating_sub(window_size);
+            if drop > 0 {
+                self.history.copy_within(drop..self.filled, 0);
+                self.block_start = self.block_start.saturating_sub(drop);
+                self.block_end -= drop;
+                self.filled -= drop;
+                // Positions before the new start of the history saturate to 0, which is a valid
+                // (if mostly useless) hint.
+                for pos in self.table.iter_mut().chain(self.long_table.iter_mut()) {
+                    *pos = pos.saturating_sub(drop as u32);
+                }
             }
         }
-        self.block_start = self.history.len();
-        self.history.extend_from_slice(block);
+        if self.history.len() < self.filled + min_len {
+            // The buffer only grows (and is zeroed) up to its largest size once
+            self.history.resize(self.filled + min_len, 0);
+        }
+        &mut self.history[self.filled..]
+    }
+
+    /// The first `len` bytes of the last [`HashMatcher::spare`] hold input now
+    pub(crate) fn fill(&mut self, len: usize) {
+        assert!(self.filled + len <= self.history.len());
+        self.filled += len;
+    }
+
+    /// Input that is not part of a block yet
+    pub(crate) fn pending(&self) -> &[u8] {
+        &self.history[self.block_end..self.filled]
+    }
+
+    /// The first `len` bytes of [`HashMatcher::pending`] become the next block
+    pub(crate) fn commit(&mut self, len: usize) {
+        assert!(len <= self.filled - self.block_end);
+        assert!(len <= MAX_BLOCK_SIZE as usize);
+        self.block_start = self.block_end;
+        self.block_end += len;
     }
 
     /// Indexes the current block for future matches without generating sequences for it
@@ -156,7 +201,7 @@ impl HashMatcher {
     }
 
     fn skip_matching_with<P: Params>(&mut self) {
-        let end = self.history.len();
+        let end = self.block_end;
         let Self {
             history,
             table,
@@ -194,12 +239,14 @@ impl HashMatcher {
         let Self {
             history,
             block_start,
+            block_end,
             table,
             long_table,
             recent_offsets,
             ..
         } = self;
-        let data = history.as_slice();
+        // Matches must end in the current block, so the data read ahead is left out
+        let data = &history[..*block_end];
         let end = data.len();
         // With the lengths known at compile time, the hashes are known to be in bounds
         let table = &mut table[..1 << P::HASH_LOG];
@@ -546,6 +593,34 @@ mod tests {
     }
 
     #[test]
+    fn matches_end_before_the_data_read_ahead() {
+        for strategy in STRATEGIES {
+            let mut matcher = HashMatcher::new();
+            matcher.reset(strategy);
+            let data: Vec<u8> = b"0123456789abcdefghij".repeat(100);
+            matcher.spare(data.len())[..data.len()].copy_from_slice(&data);
+            matcher.fill(data.len());
+            let mut offset = 0;
+            for block_len in [7, 100, 1, 500, 1392] {
+                matcher.commit(block_len);
+                assert_eq!(matcher.current_block(), &data[offset..offset + block_len]);
+                let mut covered = 0;
+                matcher.start_matching(|seq| match seq {
+                    Sequence::Literals { literals } => covered += literals.len(),
+                    Sequence::Triple {
+                        literals,
+                        match_len,
+                        ..
+                    } => covered += literals.len() + match_len,
+                });
+                assert_eq!(covered, block_len, "{:?}", strategy);
+                offset += block_len;
+                assert_eq!(matcher.pending(), &data[offset..]);
+            }
+        }
+    }
+
+    #[test]
     fn window_is_respected_and_compaction_keeps_matches_valid() {
         for strategy in STRATEGIES {
             window_is_respected(strategy);
@@ -607,7 +682,7 @@ mod tests {
                 assert!(matched < 64, "{:?}: match beyond the window", strategy);
             }
         }
-        assert!(matcher.history.len() <= COMPACTION_FACTOR * window_size);
-        assert!(total > matcher.history.len(), "history was never compacted");
+        assert!(matcher.filled <= COMPACTION_FACTOR * window_size);
+        assert!(total > matcher.filled, "history was never compacted");
     }
 }

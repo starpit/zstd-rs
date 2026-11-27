@@ -1,7 +1,6 @@
 //! Structures and utilities used for compressing/encoding data into the Zstd format.
 
 pub(crate) mod block_header;
-#[cfg(feature = "std")]
 mod block_splitter;
 pub(crate) mod blocks;
 pub(crate) mod frame_header;
@@ -114,6 +113,33 @@ pub trait Matcher {
     fn start_matching_into(&mut self, sequences: &mut BlockSequences) {
         self.start_matching(|seq| sequences.push(seq));
     }
+    /// Optionally, the matcher can provide its own input buffer that the compressor reads the
+    /// input into directly, see [`InputBuffer`]. This saves copying every block from a space into
+    /// the matcher, and lets the compressor look ahead to decide where blocks should end.
+    ///
+    /// If this returns `None` (the default), blocks are handed over with
+    /// [`Matcher::get_next_space`] and [`Matcher::commit_space`] instead.
+    fn input_buffer(&mut self) -> Option<&mut dyn InputBuffer> {
+        None
+    }
+}
+
+/// An input buffer owned by a [`Matcher`], see [`Matcher::input_buffer`].
+///
+/// The compressor reads input into [`InputBuffer::spare`] and announces it with
+/// [`InputBuffer::fill`]. Input that is not part of a block yet is [`InputBuffer::pending`].
+/// [`InputBuffer::commit`] makes the first bytes of it the next block, which then takes the place
+/// of a committed space: it is returned by [`Matcher::get_last_space`] and matched by
+/// [`Matcher::start_matching`] or [`Matcher::skip_matching`].
+pub trait InputBuffer {
+    /// Room for at least `min_len` more bytes of input
+    fn spare(&mut self, min_len: usize) -> &mut [u8];
+    /// The first `len` bytes of the room returned by the last [`InputBuffer::spare`] now hold input
+    fn fill(&mut self, len: usize);
+    /// Input that was filled in but is not part of a block yet
+    fn pending(&self) -> &[u8];
+    /// The first `len` bytes of [`InputBuffer::pending`] become the next block. At most 128 KiB.
+    fn commit(&mut self, len: usize);
 }
 
 /// The literals and sequences of a block, see [`Matcher::start_matching_into`]
