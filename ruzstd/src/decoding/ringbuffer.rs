@@ -45,6 +45,7 @@ impl RingBuffer {
     }
 
     /// Return the amount of available space (in bytes) of the buffer.
+    #[inline(always)]
     pub fn free(&self) -> usize {
         let (x, y) = self.free_slice_lengths();
 
@@ -61,6 +62,7 @@ impl RingBuffer {
     }
 
     /// Ensure that there's space for `amount` elements in the buffer.
+    #[inline(always)]
     pub fn reserve(&mut self, amount: usize) {
         let free = self.free();
         if free >= amount {
@@ -279,6 +281,7 @@ impl RingBuffer {
     // SAFETY: other code relies on this producing the lengths of free zones
     // at the beginning/end of the buffer. Everything else must be initialized
     /// Returns the size of the two unoccupied sections of memory used by the buffer.
+    #[inline(always)]
     fn free_slice_lengths(&self) -> (usize, usize) {
         // TODO can we do this branchless?
         let (len_after_tail, len_to_head) = if self.tail < self.head {
