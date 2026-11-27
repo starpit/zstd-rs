@@ -262,7 +262,14 @@ fn decode_sequence_without_rle(
         });
     }
 
-    let (obits, ml_add, ll_add) = br.get_bits_triple_unchecked(of_code, ml_num_bits, ll_num_bits);
+    // After a refill at least 56 bits are available. Long literal runs and matches far back
+    // can need more extra bits than that (up to 16 + 16 + 31), those are read with refills
+    // in between.
+    let (obits, ml_add, ll_add) = if of_code + ml_num_bits + ll_num_bits <= 56 {
+        br.get_bits_triple_unchecked(of_code, ml_num_bits, ll_num_bits)
+    } else {
+        br.get_bits_triple(of_code, ml_num_bits, ll_num_bits)
+    };
     let offset = obits as u32 + (1u32 << of_code);
 
     if offset == 0 {
@@ -540,4 +547,78 @@ fn test_ll_default() {
     assert!(table.decode[59].symbol == 24);
     assert!(table.decode[59].num_bits == 5);
     assert!(table.decode[59].base_line == 32);
+}
+
+#[test]
+fn sequences_with_more_extra_bits_than_one_refill_provides() {
+    use crate::bit_io::BitWriter;
+    use crate::fse::fse_encoder::{default_ll_table, default_ml_table, default_of_table};
+
+    // Literal length code 35 (16 extra bits), match length code 52 (16 extra bits) and offset
+    // code 28 (28 extra bits): 60 extra bits per sequence, more than the 57 bits that are
+    // guaranteed to be available after a refill.
+    let expected: Vec<Sequence> = (0..8u32)
+        .map(|i| Sequence {
+            ll: 65536 + 12345 + i,
+            ml: 65539 + 54321 - i,
+            of: (1 << 28) + (0xABCDEF * (i + 1)) % (1 << 28),
+        })
+        .collect();
+    let (ll_code, ml_code, of_code) = (35u8, 52u8, 28u8);
+    let extra = |seq: &Sequence| {
+        (
+            (seq.ll - 65536) as u64,
+            (seq.ml - 65539) as u64,
+            (seq.of - (1 << 28)) as u64,
+        )
+    };
+
+    // Encode like the encoder does: the last sequence first, states in reverse
+    let (ll_table, ml_table, of_table) =
+        (default_ll_table(), default_ml_table(), default_of_table());
+    let mut writer = BitWriter::new();
+    let (ll_add, ml_add, of_add) = extra(&expected[expected.len() - 1]);
+    let mut ll_state = ll_table.initial_state(ll_code);
+    let mut ml_state = ml_table.initial_state(ml_code);
+    let mut of_state = of_table.initial_state(of_code);
+    writer.write_bits(ll_add, 16);
+    writer.write_bits(ml_add, 16);
+    writer.write_bits(of_add, 28);
+    for seq in expected[..expected.len() - 1].iter().rev() {
+        of_table.encode_symbol(&mut of_state, of_code, &mut writer);
+        ml_table.encode_symbol(&mut ml_state, ml_code, &mut writer);
+        ll_table.encode_symbol(&mut ll_state, ll_code, &mut writer);
+        let (ll_add, ml_add, of_add) = extra(seq);
+        writer.write_bits(ll_add, 16);
+        writer.write_bits(ml_add, 16);
+        writer.write_bits(of_add, 28);
+    }
+    ml_table.flush_state(ml_state, &mut writer);
+    of_table.flush_state(of_state, &mut writer);
+    ll_table.flush_state(ll_state, &mut writer);
+    let padding = writer.misaligned();
+    writer.write_bits(1u8, if padding == 0 { 8 } else { padding });
+
+    // Sequence section header: number of sequences, then all tables predefined
+    let mut section_bytes = alloc::vec![expected.len() as u8, 0];
+    section_bytes.extend(writer.dump());
+    let mut header = SequencesHeader::new();
+    let header_len = header.parse_from_header(&section_bytes).unwrap() as usize;
+
+    let mut scratch = FSEScratch::new();
+    let mut decoded = Vec::new();
+    decode_sequences(
+        &header,
+        &section_bytes[header_len..],
+        &mut scratch,
+        |seq| -> Result<(), DecodeSequenceError> {
+            decoded.push(seq);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let as_tuples = |seqs: &[Sequence]| -> Vec<(u32, u32, u32)> {
+        seqs.iter().map(|s| (s.ll, s.ml, s.of)).collect()
+    };
+    assert_eq!(as_tuples(&decoded), as_tuples(&expected));
 }
