@@ -244,6 +244,22 @@ impl DecodeBuffer {
         self.drain_to(write_limit, |buf| write_all_bytes(&mut sink, buf))
     }
 
+    /// Appends up to `max` bytes to `target`. Unless `all` is set, keeps the window.
+    pub fn drain_into_vec(&mut self, target: &mut Vec<u8>, max: usize, all: bool) -> usize {
+        let available = if all {
+            self.can_drain()
+        } else {
+            self.can_drain_to_window_size().unwrap_or(0)
+        };
+        let amount = available.min(max);
+        target.reserve(amount);
+        self.drain_to(amount, |buf| {
+            target.extend_from_slice(buf);
+            (buf.len(), Ok(()))
+        })
+        .unwrap_or(0)
+    }
+
     pub fn read_all(&mut self, target: &mut [u8]) -> Result<usize, Error> {
         let amount = self.buffer.len().min(target.len());
 

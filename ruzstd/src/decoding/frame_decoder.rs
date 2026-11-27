@@ -594,19 +594,51 @@ impl FrameDecoder {
         output: &mut Vec<u8>,
     ) -> Result<(), FrameDecoderError> {
         let len = output.len();
+        let result = self.decode_all_into_capacity(input, output);
+        if result.is_err() {
+            output.truncate(len);
+        }
+        result
+    }
+
+    /// Like [`FrameDecoder::decode_all`], but appends to `output` within its capacity.
+    /// Unlike passing the spare capacity as a slice, the spare capacity doesn't need to be zeroed first.
+    fn decode_all_into_capacity(
+        &mut self,
+        mut input: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<(), FrameDecoderError> {
         let cap = output.capacity();
-        output.resize(cap, 0);
-        match self.decode_all(input, &mut output[len..]) {
-            Ok(bytes_written) => {
-                let new_len = core::cmp::min(len + bytes_written, cap); // Sanitizes `bytes_written`.
-                output.resize(new_len, 0);
-                Ok(())
-            }
-            Err(e) => {
-                output.resize(len, 0);
-                Err(e)
+        while !input.is_empty() {
+            match self.init(&mut input) {
+                Ok(_) => {}
+                Err(FrameDecoderError::ReadFrameHeaderError(
+                    crate::decoding::errors::ReadFrameHeaderError::SkipFrame { length, .. },
+                )) => {
+                    input = input
+                        .get(length as usize..)
+                        .ok_or(FrameDecoderError::FailedToSkipFrame)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            loop {
+                self.decode_blocks(&mut input, BlockDecodingStrategy::UptoBytes(1024 * 1024))?;
+                let state = self.state.as_mut().unwrap();
+                let finished = state.frame_finished;
+                state
+                    .decoder_scratch
+                    .buffer
+                    .drain_into_vec(output, cap - output.len(), finished);
+                if self.can_collect() != 0 {
+                    return Err(FrameDecoderError::TargetTooSmall);
+                }
+                if self.is_finished() {
+                    break;
+                }
             }
         }
+        Ok(())
     }
 }
 
