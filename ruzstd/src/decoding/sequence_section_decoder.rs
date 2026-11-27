@@ -8,6 +8,7 @@ use crate::blocks::sequence_section::{
 };
 use crate::decoding::errors::DecodeSequenceError;
 use crate::fse::FSEDecoder;
+#[cfg(test)]
 use alloc::vec::Vec;
 
 /// Receives the sequences [`decode_sequences`] decodes.
@@ -406,7 +407,7 @@ fn maybe_update_fse_tables(
             vprintln!("Use predefined ll table");
             scratch.literal_lengths.build_from_probabilities(
                 LL_DEFAULT_ACC_LOG,
-                &Vec::from(&LITERALS_LENGTH_DEFAULT_DISTRIBUTION[..]),
+                &LITERALS_LENGTH_DEFAULT_DISTRIBUTION,
             )?;
             scratch.ll_rle = None;
         }
@@ -439,10 +440,9 @@ fn maybe_update_fse_tables(
         }
         ModeType::Predefined => {
             vprintln!("Use predefined of table");
-            scratch.offsets.build_from_probabilities(
-                OF_DEFAULT_ACC_LOG,
-                &Vec::from(&OFFSET_DEFAULT_DISTRIBUTION[..]),
-            )?;
+            scratch
+                .offsets
+                .build_from_probabilities(OF_DEFAULT_ACC_LOG, &OFFSET_DEFAULT_DISTRIBUTION)?;
             scratch.of_rle = None;
         }
         ModeType::Repeat => {
@@ -474,10 +474,9 @@ fn maybe_update_fse_tables(
         }
         ModeType::Predefined => {
             vprintln!("Use predefined ml table");
-            scratch.match_lengths.build_from_probabilities(
-                ML_DEFAULT_ACC_LOG,
-                &Vec::from(&MATCH_LENGTH_DEFAULT_DISTRIBUTION[..]),
-            )?;
+            scratch
+                .match_lengths
+                .build_from_probabilities(ML_DEFAULT_ACC_LOG, &MATCH_LENGTH_DEFAULT_DISTRIBUTION)?;
             scratch.ml_rle = None;
         }
         ModeType::Repeat => {
@@ -525,10 +524,7 @@ const OFFSET_DEFAULT_DISTRIBUTION: [i32; 29] = [
 fn test_ll_default() {
     let mut table = crate::fse::FSETable::new(MAX_LITERAL_LENGTH_CODE);
     table
-        .build_from_probabilities(
-            LL_DEFAULT_ACC_LOG,
-            &Vec::from(&LITERALS_LENGTH_DEFAULT_DISTRIBUTION[..]),
-        )
+        .build_from_probabilities(LL_DEFAULT_ACC_LOG, &LITERALS_LENGTH_DEFAULT_DISTRIBUTION)
         .unwrap();
 
     #[cfg(feature = "std")]

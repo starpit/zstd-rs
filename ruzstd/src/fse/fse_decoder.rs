@@ -166,7 +166,16 @@ impl FSETable {
         if acc_log == 0 {
             return Err(FSETableError::AccLogIsZero);
         }
-        self.symbol_probabilities = probs.to_vec();
+        // The table only depends on the probabilities, so a table built from the same ones
+        // (like the predefined tables, which many blocks use) doesn't need to be built again
+        if !self.decode.is_empty()
+            && acc_log == self.accuracy_log
+            && probs == self.symbol_probabilities.as_slice()
+        {
+            return Ok(());
+        }
+        self.symbol_probabilities.clear();
+        self.symbol_probabilities.extend_from_slice(probs);
         self.accuracy_log = acc_log;
         self.build_decoding_table()
     }
@@ -231,25 +240,25 @@ impl FSETable {
             }
         }
 
-        // baselines and num_bits can only be calculated when all symbols have been spread
+        // Baselines and num_bits can only be calculated when all symbols have been spread.
+        // Like FSE_buildDTable: the states of a symbol with probability p are numbered p, p+1, ...
+        // in table order. A state numbered n reads acc_log - log2(n) bits on top of its baseline.
         self.symbol_counter.clear();
-        self.symbol_counter
-            .resize(self.symbol_probabilities.len(), 0);
-        for idx in 0..negative_idx {
-            let entry = &mut self.decode[idx];
-            let symbol = entry.symbol;
-            let prob = self.symbol_probabilities[symbol as usize];
-
-            let symbol_count = self.symbol_counter[symbol as usize];
-            let (bl, nb) = calc_baseline_and_numbits(table_size as u32, prob as u32, symbol_count);
-
-            //println!("symbol: {:2}, table: {}, prob: {:3}, count: {:3}, bl: {:3}, nb: {:2}", symbol, table_size, prob, symbol_count, bl, nb);
-
-            assert!(nb <= self.accuracy_log);
-            self.symbol_counter[symbol as usize] += 1;
-
-            entry.base_line = bl;
-            entry.num_bits = nb;
+        self.symbol_counter.extend(
+            self.symbol_probabilities
+                .iter()
+                .map(|&prob| prob.max(0) as u32),
+        );
+        let accuracy_log = self.accuracy_log as u32;
+        for entry in &mut self.decode[..negative_idx] {
+            let state_number = &mut self.symbol_counter[entry.symbol as usize];
+            // Only 0 for probabilities that don't add up (which the public
+            // build_from_probabilities doesn't reject): build a useless table instead of panicking
+            let state = (*state_number).max(1);
+            let num_bits = accuracy_log - state.ilog2();
+            entry.num_bits = num_bits as u8;
+            entry.base_line = (state << num_bits) - table_size as u32;
+            *state_number += 1;
         }
         Ok(())
     }
@@ -372,6 +381,7 @@ fn next_position(mut p: usize, table_size: usize) -> usize {
     p
 }
 
+#[cfg(test)]
 fn calc_baseline_and_numbits(
     num_states_total: u32,
     num_states_symbol: u32,
@@ -397,5 +407,63 @@ fn calc_baseline_and_numbits(
     } else {
         let index_shifted = state_number - num_double_width_state_slices;
         ((index_shifted * slice_width), num_bits as u8)
+    }
+}
+
+#[test]
+fn baselines_match_the_slice_calculation() {
+    // Compare against the previous calculation for many distributions
+    let mut rng = 0x1234_5678u32;
+    let mut random = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    for _ in 0..500 {
+        let acc_log = 5 + (random() % 5) as u8;
+        let table_size = 1i32 << acc_log;
+        let num_symbols = 2 + random() as usize % 30;
+        let mut probs = alloc::vec![0i32; num_symbols];
+        let mut left = table_size;
+        for prob in probs.iter_mut() {
+            if left <= 0 {
+                break;
+            }
+            *prob = match random() % 4 {
+                0 => 0,
+                1 => -1,
+                _ => 1 + (random() % (left as u32 / 2).max(1)) as i32,
+            };
+            left -= prob.abs();
+        }
+        if left < 0 {
+            continue;
+        }
+        let last = probs.iter().rposition(|&p| p > 0);
+        match last {
+            Some(last) => probs[last] += left,
+            None => continue,
+        }
+
+        let sum: i32 = probs.iter().map(|p| p.abs()).sum();
+        assert_eq!(sum, table_size, "{:?}", probs);
+        let mut table = FSETable::new(255);
+        table.build_from_probabilities(acc_log, &probs).unwrap();
+        let mut counter = alloc::vec![0u32; num_symbols];
+        for entry in &table.decode {
+            let prob = probs[entry.symbol as usize];
+            if prob == -1 {
+                assert_eq!((entry.base_line, entry.num_bits), (0, acc_log));
+                continue;
+            }
+            let expected = calc_baseline_and_numbits(
+                table_size as u32,
+                prob as u32,
+                counter[entry.symbol as usize],
+            );
+            counter[entry.symbol as usize] += 1;
+            assert_eq!((entry.base_line, entry.num_bits), expected, "{:?}", probs);
+        }
     }
 }
