@@ -79,7 +79,15 @@ pub fn compress_to_vec_parallel(data: &[u8], level: CompressionLevel, threads: u
             ));
         }
     };
-    std::thread::scope(|scope| {
+    let checksum = std::thread::scope(|scope| {
+        // The checksum covers all of the input, so it is computed alongside the jobs
+        #[cfg(feature = "hash")]
+        let checksum = scope.spawn(|| {
+            use core::hash::Hasher;
+            let mut hasher = twox_hash::XxHash64::with_seed(0);
+            hasher.write(data);
+            hasher.finish() as u32
+        });
         let workers: Vec<_> = (1..threads).map(|_| scope.spawn(compress_jobs)).collect();
         let mut finished = compress_jobs();
         for worker in workers {
@@ -88,6 +96,10 @@ pub fn compress_to_vec_parallel(data: &[u8], level: CompressionLevel, threads: u
         for (job, output) in finished {
             results[job] = Some(output);
         }
+        #[cfg(feature = "hash")]
+        return Some(checksum.join().unwrap());
+        #[cfg(not(feature = "hash"))]
+        None::<u32>
     });
 
     let mut output = Vec::with_capacity(results.iter().flatten().map(Vec::len).sum::<usize>() + 32);
@@ -102,12 +114,8 @@ pub fn compress_to_vec_parallel(data: &[u8], level: CompressionLevel, threads: u
     for result in results {
         output.extend_from_slice(&result.unwrap());
     }
-    #[cfg(feature = "hash")]
-    {
-        use core::hash::Hasher;
-        let mut hasher = twox_hash::XxHash64::with_seed(0);
-        hasher.write(data);
-        output.extend_from_slice(&(hasher.finish() as u32).to_le_bytes());
+    if let Some(checksum) = checksum {
+        output.extend_from_slice(&checksum.to_le_bytes());
     }
     output
 }
