@@ -6,6 +6,7 @@
 
 use super::frame;
 use crate::decoding;
+use crate::decoding::block_decoder::{BlockSource, Reader};
 use crate::decoding::dictionary::Dictionary;
 use crate::decoding::errors::FrameDecoderError;
 use crate::decoding::scratch::DecoderScratch;
@@ -325,7 +326,17 @@ impl FrameDecoder {
     /// about that you can just choose the strategy "All" and have all blocks of the frame decoded into the buffer
     pub fn decode_blocks(
         &mut self,
-        mut source: impl Read,
+        source: impl Read,
+        strat: BlockDecodingStrategy,
+    ) -> Result<bool, FrameDecoderError> {
+        self.decode_blocks_from(Reader(source), strat)
+    }
+
+    /// Like [`FrameDecoder::decode_blocks`]. A slice as the source lends the content of the
+    /// blocks instead of having it copied.
+    fn decode_blocks_from(
+        &mut self,
+        mut source: impl BlockSource,
         strat: BlockDecodingStrategy,
     ) -> Result<bool, FrameDecoderError> {
         use FrameDecoderError as err;
@@ -575,7 +586,7 @@ impl FrameDecoder {
                 Err(e) => return Err(e),
             };
             loop {
-                self.decode_blocks(&mut input, BlockDecodingStrategy::UptoBytes(1024 * 1024))?;
+                self.decode_blocks_from(&mut input, BlockDecodingStrategy::UptoBytes(1024 * 1024))?;
                 let bytes_written = self
                     .read(output)
                     .map_err(FrameDecoderError::FailedToDrainDecodebuffer)?;
@@ -671,7 +682,10 @@ impl FrameDecoder {
                 buffer.start_in_place(output);
             }
             loop {
-                self.decode_blocks(&mut *input, BlockDecodingStrategy::UptoBytes(1024 * 1024))?;
+                self.decode_blocks_from(
+                    &mut *input,
+                    BlockDecodingStrategy::UptoBytes(1024 * 1024),
+                )?;
                 let state = self.state.as_mut().unwrap();
                 let finished = state.frame_finished;
                 let buffer = &mut state.decoder_scratch.buffer;

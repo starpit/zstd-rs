@@ -14,7 +14,67 @@ use crate::decoding::errors::{
 };
 use crate::decoding::scratch::DecoderScratch;
 use crate::decoding::sequence_execution::{InPlaceSequenceExecutor, SequenceExecutor};
-use crate::io::Read;
+use crate::io::{Error, Read};
+use alloc::vec::Vec;
+
+/// Where blocks are read from. A slice lends the content of a compressed block, other sources
+/// read it into a buffer.
+pub(crate) trait BlockSource: Read {
+    /// Consumes the next `len` bytes and returns them, read into `buffer` if they can't be
+    /// borrowed.
+    fn block_content<'s>(
+        &'s mut self,
+        len: usize,
+        buffer: &'s mut Vec<u8>,
+    ) -> Result<&'s [u8], Error> {
+        buffer.resize(len, 0);
+        self.read_exact(buffer)?;
+        Ok(buffer)
+    }
+}
+
+impl BlockSource for &[u8] {
+    fn block_content<'s>(
+        &'s mut self,
+        len: usize,
+        buffer: &'s mut Vec<u8>,
+    ) -> Result<&'s [u8], Error> {
+        if len > self.len() {
+            // Fails like reading from the slice
+            buffer.resize(len, 0);
+            self.read_exact(buffer)?;
+            return Ok(buffer);
+        }
+        let (content, rest) = self.split_at(len);
+        *self = rest;
+        Ok(content)
+    }
+}
+
+impl<S: BlockSource> BlockSource for &mut S {
+    fn block_content<'s>(
+        &'s mut self,
+        len: usize,
+        buffer: &'s mut Vec<u8>,
+    ) -> Result<&'s [u8], Error> {
+        (**self).block_content(len, buffer)
+    }
+}
+
+/// Reads blocks from any reader, into a buffer.
+pub(crate) struct Reader<R>(pub R);
+
+impl<R: Read> Read for Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.0.read(buf)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), Error> {
+        self.0.read_exact(buf)
+    }
+}
+
+impl<R: Read> BlockSource for Reader<R> {}
 
 pub struct BlockDecoder {
     header_buffer: [u8; 3],
@@ -41,7 +101,7 @@ impl BlockDecoder {
         &mut self,
         header: &BlockHeader,
         workspace: &mut DecoderScratch, //reuse this as often as possible. Not only if the trees are reused but also reuse the allocations when building new trees
-        mut source: impl Read,
+        mut source: impl BlockSource,
     ) -> Result<u64, DecodeBlockContentError> {
         match self.internal_state {
             DecoderState::ReadyToDecodeNextBody => { /* Happy :) */ }
@@ -111,18 +171,16 @@ impl BlockDecoder {
         &mut self,
         header: &BlockHeader,
         workspace: &mut DecoderScratch, //reuse this as often as possible. Not only if the trees are reused but also reuse the allocations when building new trees
-        mut source: impl Read,
+        mut source: impl BlockSource,
         max_block_decoded_len: usize,
     ) -> Result<(), DecompressBlockError> {
         // The compressed size is also bounded by Block_Maximum_Size
         // (RFC 8878 3.1.1.2.4). Check before materializing the body.
         Self::check_decompressed_size(header.content_size as usize, max_block_decoded_len)?;
-        workspace
-            .block_content_buffer
-            .resize(header.content_size as usize, 0);
-
-        source.read_exact(workspace.block_content_buffer.as_mut_slice())?;
-        let raw = workspace.block_content_buffer.as_slice();
+        let raw = source.block_content(
+            header.content_size as usize,
+            &mut workspace.block_content_buffer,
+        )?;
 
         let mut section = LiteralsSection::new();
         let bytes_in_literals_header = section.parse_from_header(raw)?;
