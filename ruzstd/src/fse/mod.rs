@@ -19,30 +19,6 @@ pub use fse_decoder::*;
 pub mod fse_encoder;
 
 #[test]
-fn tables_equal() {
-    let probs = &[0, 0, -1, 3, 2, 2, (1 << 6) - 8];
-    let mut dec_table = FSETable::new(255);
-    dec_table.build_from_probabilities(6, probs).unwrap();
-    let enc_table = fse_encoder::build_table_from_probabilities(probs, 6);
-
-    check_tables(&dec_table, &enc_table);
-}
-
-#[cfg(any(test, feature = "fuzz_exports"))]
-fn check_tables(dec_table: &fse_decoder::FSETable, enc_table: &fse_encoder::FSETable) {
-    for (idx, dec_state) in dec_table.decode.iter().enumerate() {
-        let enc_states = &enc_table.states[dec_state.symbol as usize];
-        let enc_state = enc_states
-            .states
-            .iter()
-            .find(|state| state.index == idx)
-            .unwrap();
-        assert_eq!(enc_state.baseline, dec_state.base_line as usize);
-        assert_eq!(enc_state.num_bits, dec_state.num_bits);
-    }
-}
-
-#[test]
 fn roundtrip() {
     round_trip(&(0..64).collect::<alloc::vec::Vec<_>>());
     let mut data = alloc::vec![];
@@ -99,14 +75,11 @@ pub fn round_trip(data: &[u8]) {
     let mut dec_table = FSETable::new(255);
     encoder.encode(data);
     let acc_log = encoder.acc_log();
-    let enc_table = encoder.into_table();
     let encoded = writer.dump();
 
     let table_bytes = dec_table.build_decoder(&encoded, acc_log).unwrap();
     let encoded = &encoded[table_bytes..];
     let mut decoder = FSEDecoder::new(&dec_table);
-
-    check_tables(&dec_table, &enc_table);
 
     let mut br = BitReaderReversed::new(encoded);
     let mut skipped_bits = 0;

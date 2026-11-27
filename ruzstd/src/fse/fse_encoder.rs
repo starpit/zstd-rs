@@ -11,11 +11,6 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         FSEEncoder { table, writer }
     }
 
-    #[cfg(any(test, feature = "fuzz_exports"))]
-    pub fn into_table(self) -> FSETable {
-        self.table
-    }
-
     /// Encodes the data using the provided table
     /// Writes
     /// * Table description
@@ -26,15 +21,11 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     pub fn encode(&mut self, data: &[u8]) {
         self.write_table();
 
-        let mut state = self.table.start_state(data[data.len() - 1]);
+        let mut state = self.table.initial_state(data[data.len() - 1]);
         for x in data[0..data.len() - 1].iter().rev().copied() {
-            let next = self.table.next_state(x, state.index);
-            let diff = state.index - next.baseline;
-            self.writer.write_bits(diff as u64, next.num_bits as usize);
-            state = next;
+            self.table.encode_symbol(&mut state, x, self.writer);
         }
-        self.writer
-            .write_bits(state.index as u64, self.acc_log() as usize);
+        self.table.flush_state(state, self.writer);
 
         let bits_to_fill = self.writer.misaligned();
         if bits_to_fill == 0 {
@@ -53,29 +44,17 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     pub fn encode_interleaved(&mut self, data: &[u8]) {
         self.write_table();
 
-        let mut state_1 = self.table.start_state(data[data.len() - 1]);
-        let mut state_2 = self.table.start_state(data[data.len() - 2]);
+        let mut state_1 = self.table.initial_state(data[data.len() - 1]);
+        let mut state_2 = self.table.initial_state(data[data.len() - 2]);
 
         // The first two symbols are represented by the start states
         // Then encode the state transitions for two symbols at a time
         let mut idx = data.len() - 4;
         loop {
-            {
-                let state = state_1;
-                let x = data[idx + 1];
-                let next = self.table.next_state(x, state.index);
-                let diff = state.index - next.baseline;
-                self.writer.write_bits(diff as u64, next.num_bits as usize);
-                state_1 = next;
-            }
-            {
-                let state = state_2;
-                let x = data[idx];
-                let next = self.table.next_state(x, state.index);
-                let diff = state.index - next.baseline;
-                self.writer.write_bits(diff as u64, next.num_bits as usize);
-                state_2 = next;
-            }
+            self.table
+                .encode_symbol(&mut state_1, data[idx + 1], self.writer);
+            self.table
+                .encode_symbol(&mut state_2, data[idx], self.writer);
 
             if idx < 2 {
                 break;
@@ -86,22 +65,12 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         // Determine if we have an even or odd number of symbols to encode
         // If odd we need to encode the last states transition and encode the final states in the flipped order
         if idx == 1 {
-            let state = state_1;
-            let x = data[0];
-            let next = self.table.next_state(x, state.index);
-            let diff = state.index - next.baseline;
-            self.writer.write_bits(diff as u64, next.num_bits as usize);
-            state_1 = next;
-
-            self.writer
-                .write_bits(state_2.index as u64, self.acc_log() as usize);
-            self.writer
-                .write_bits(state_1.index as u64, self.acc_log() as usize);
+            self.table.encode_symbol(&mut state_1, data[0], self.writer);
+            self.table.flush_state(state_2, self.writer);
+            self.table.flush_state(state_1, self.writer);
         } else {
-            self.writer
-                .write_bits(state_1.index as u64, self.acc_log() as usize);
-            self.writer
-                .write_bits(state_2.index as u64, self.acc_log() as usize);
+            self.table.flush_state(state_1, self.writer);
+            self.table.flush_state(state_2, self.writer);
         }
 
         let bits_to_fill = self.writer.misaligned();
@@ -116,21 +85,25 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         self.table.write_table(self.writer);
     }
 
+    #[cfg(any(test, feature = "fuzz_exports"))]
     pub(super) fn acc_log(&self) -> u8 {
         self.table.acc_log()
     }
 }
 
+/// A table for encoding with FSE, built like `FSE_buildCTable` of the reference implementation.
+///
+/// Tables can be rebuilt in place, so encoding many blocks doesn't allocate.
 #[derive(Debug, Clone)]
 pub struct FSETable {
-    /// Indexed by symbol
-    pub(super) states: [SymbolStates; 256],
-    /// Sum of all states.states.len()
+    /// `1 << acc_log`
     pub(crate) table_size: usize,
-    /// For [`FSETable::encode_symbol`]: the states of each symbol (as `table_size + index`),
+    /// Normalized probabilities, indexed by symbol. `-1` stands for "less than one".
+    probs: [i32; 256],
+    /// The states of each symbol (as `table_size + index in the decoding table`),
     /// grouped by symbol and ordered by index within a group
-    state_table: Vec<u16>,
-    /// For [`FSETable::encode_symbol`], indexed by symbol
+    state_table: Vec<u32>,
+    /// Indexed by symbol
     transforms: [SymbolTransform; 256],
 }
 
@@ -145,72 +118,164 @@ struct SymbolTransform {
 }
 
 impl FSETable {
-    fn new(states: [SymbolStates; 256], table_size: usize) -> Self {
-        let mut table = FSETable {
-            states,
-            table_size,
+    /// A table that can't encode anything yet, to be filled with one of the `rebuild` functions
+    pub(crate) fn empty() -> Self {
+        FSETable {
+            table_size: 0,
+            probs: [0; 256],
             state_table: Vec::new(),
             transforms: [SymbolTransform::default(); 256],
-        };
-        table.build_transforms();
+        }
+    }
+
+    /// `probs` are normalized probabilities indexed by symbol that sum up to `1 << acc_log`.
+    pub(crate) fn from_probabilities(probs: &[i32], acc_log: u8) -> Self {
+        let mut table = Self::empty();
+        let mut all_probs = [0; 256];
+        all_probs[..probs.len()].copy_from_slice(probs);
+        table.rebuild(&all_probs, acc_log);
         table
     }
 
-    /// Builds the tables for [`FSETable::encode_symbol`] (`FSE_buildCTable` in the reference implementation)
-    fn build_transforms(&mut self) {
-        let table_size = self.table_size as u32;
-        let acc_log = self.acc_log() as u32;
-        let mut symbol_at = alloc::vec![0u8; self.table_size];
-        for (symbol, states) in self.states.iter().enumerate() {
-            for state in &states.states {
-                symbol_at[state.index] = symbol as u8;
+    /// Rebuilds the table for symbols that occur as often as in `counts` (indexed by symbol, may have trailing zeros)
+    pub(crate) fn rebuild_from_counts(
+        &mut self,
+        counts: &[usize],
+        max_log: u8,
+        avoid_0_numbit: bool,
+    ) {
+        let max_symbol = counts.iter().rposition(|&count| count > 0).unwrap_or(0);
+        let mut probs = [0; 256];
+        let acc_log = normalize_counts(&counts[..=max_symbol], max_log, avoid_0_numbit, &mut probs);
+        self.rebuild(&probs, acc_log);
+    }
+
+    /// Rebuilds this table as the table of the RLE compression mode of the sequence section:
+    /// every value is `symbol`, so neither the initial state nor any state transition
+    /// takes up bits in the bitstream.
+    ///
+    /// This table has no description that could be written with [`FSETable::write_table`];
+    /// in RLE mode only the symbol itself is written.
+    pub(crate) fn rebuild_rle(&mut self, symbol: u8) {
+        let mut probs = [0; 256];
+        probs[symbol as usize] = 1;
+        self.rebuild(&probs, 0);
+    }
+
+    pub(crate) fn rle(symbol: u8) -> Self {
+        let mut table = Self::empty();
+        table.rebuild_rle(symbol);
+        table
+    }
+
+    /// Builds the table from normalized probabilities (`FSE_buildCTable` in the reference implementation)
+    fn rebuild(&mut self, probs: &[i32; 256], acc_log: u8) {
+        let table_size = 1usize << acc_log;
+        self.table_size = table_size;
+        self.probs = *probs;
+
+        // Spread the symbols over the decoding table exactly like the decoder does:
+        // symbols with probability -1 at the end, the others with a fixed step.
+        // `state_table` is used to hold the symbol at each position for now.
+        self.state_table.clear();
+        self.state_table.resize(table_size, 0);
+        let mut negative_idx = table_size - 1;
+        for (symbol, &prob) in probs.iter().enumerate() {
+            if prob == -1 {
+                self.state_table[negative_idx] = symbol as u32;
+                negative_idx = negative_idx.wrapping_sub(1);
+            }
+        }
+        let mut position = 0;
+        for (symbol, &prob) in probs.iter().enumerate() {
+            for _ in 0..prob.max(0) {
+                self.state_table[position] = symbol as u32;
+                position = next_position(position, table_size);
+                while position > negative_idx {
+                    position = next_position(position, table_size);
+                }
             }
         }
 
-        let mut next_slot = [0usize; 256];
+        // Each symbol gets as many consecutive slots in the state table as it has states
+        let acc_log = acc_log as u32;
+        let mut next_slot = [0u32; 256];
         let mut total = 0i32;
-        for (symbol, states) in self.states.iter().enumerate() {
+        for (symbol, &prob) in probs.iter().enumerate() {
             let transform = &mut self.transforms[symbol];
-            match states.probability {
+            match prob {
                 0 => {
                     // Never used, but must not overflow if it is
-                    transform.delta_nb_bits = ((acc_log + 1) << 16).wrapping_sub(table_size);
+                    *transform = SymbolTransform {
+                        delta_nb_bits: ((acc_log + 1) << 16).wrapping_sub(table_size as u32),
+                        delta_find_state: 0,
+                    };
                 }
                 -1 | 1 => {
-                    transform.delta_nb_bits = (acc_log << 16).wrapping_sub(table_size);
-                    transform.delta_find_state = total - 1;
-                    next_slot[symbol] = total as usize;
+                    *transform = SymbolTransform {
+                        delta_nb_bits: (acc_log << 16).wrapping_sub(table_size as u32),
+                        delta_find_state: total - 1,
+                    };
+                    next_slot[symbol] = total as u32;
                     total += 1;
                 }
-                probability => {
-                    let probability = probability as u32;
-                    let max_bits_out = acc_log - (probability - 1).ilog2();
-                    let min_state_plus = probability << max_bits_out;
-                    transform.delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
-                    transform.delta_find_state = total - probability as i32;
-                    next_slot[symbol] = total as usize;
-                    total += probability as i32;
+                prob => {
+                    let prob = prob as u32;
+                    let max_bits_out = acc_log - (prob - 1).ilog2();
+                    let min_state_plus = prob << max_bits_out;
+                    *transform = SymbolTransform {
+                        delta_nb_bits: (max_bits_out << 16).wrapping_sub(min_state_plus),
+                        delta_find_state: total - prob as i32,
+                    };
+                    next_slot[symbol] = total as u32;
+                    total += prob as i32;
                 }
             }
         }
+        assert_eq!(total as usize, table_size, "probabilities don't add up");
 
-        self.state_table = alloc::vec![0; self.table_size];
-        for (index, symbol) in symbol_at.iter().copied().enumerate() {
+        // Put the states into the slots of their symbols, in order of their position.
+        // The symbols are copied out first since the slots overwrite them.
+        let mut symbol_at = [0u8; 1 << 9];
+        let symbols: &mut [u8] = if table_size <= symbol_at.len() {
+            &mut symbol_at[..table_size]
+        } else {
+            // Only for unusually large tables (tests); the format allows at most 2^9 states
+            return self.place_states_large(next_slot);
+        };
+        for (symbol, &slot) in symbols.iter_mut().zip(&self.state_table) {
+            *symbol = slot as u8;
+        }
+        for (position, &symbol) in symbols.iter().enumerate() {
             let slot = &mut next_slot[symbol as usize];
-            self.state_table[*slot] = (self.table_size + index) as u16;
+            self.state_table[*slot as usize] = (table_size + position) as u32;
+            *slot += 1;
+        }
+    }
+
+    fn place_states_large(&mut self, mut next_slot: [u32; 256]) {
+        let symbols: Vec<u32> = self.state_table.clone();
+        for (position, &symbol) in symbols.iter().enumerate() {
+            let slot = &mut next_slot[symbol as usize];
+            self.state_table[*slot as usize] = (self.table_size + position) as u32;
             *slot += 1;
         }
     }
 
     /// The initial state for encoding (backwards) a stream that ends with `symbol`,
-    /// in the representation [`FSETable::encode_symbol`] works with
+    /// in the representation [`FSETable::encode_symbol`] works with (`FSE_initCState2`)
     #[inline(always)]
     pub(crate) fn initial_state(&self, symbol: u8) -> u32 {
-        (self.table_size + self.start_state(symbol).index) as u32
+        debug_assert!(self.probs[symbol as usize] != 0);
+        let transform = self.transforms[symbol as usize];
+        let num_bits = transform.delta_nb_bits.wrapping_add(1 << 15) >> 16;
+        let value = (num_bits << 16).wrapping_sub(transform.delta_nb_bits);
+        let slot = (value >> num_bits) as i32 + transform.delta_find_state;
+        self.state_table[slot as usize]
     }
 
     /// Writes the bits that lead from the state of `symbol` to the current `state`
-    /// and moves `state` to that state. Equivalent to [`FSETable::next_state`] but in constant time.
+    /// and moves `state` to that state
     #[inline(always)]
     pub(crate) fn encode_symbol<V: AsMut<Vec<u8>>>(
         &self,
@@ -222,23 +287,13 @@ impl FSETable {
         let num_bits = state.wrapping_add(transform.delta_nb_bits) >> 16;
         writer.write_bits(*state & ((1 << num_bits) - 1), num_bits as usize);
         let slot = (*state >> num_bits) as i32 + transform.delta_find_state;
-        *state = self.state_table[slot as usize] as u32;
+        *state = self.state_table[slot as usize];
     }
 
     /// Writes the final state, which the decoder reads first
     #[inline(always)]
     pub(crate) fn flush_state<V: AsMut<Vec<u8>>>(&self, state: u32, writer: &mut BitWriter<V>) {
         writer.write_bits(state - self.table_size as u32, self.acc_log() as usize);
-    }
-
-    pub(crate) fn next_state(&self, symbol: u8, idx: usize) -> &State {
-        let states = &self.states[symbol as usize];
-        states.get(idx, self.table_size)
-    }
-
-    pub(crate) fn start_state(&self, symbol: u8) -> &State {
-        let states = &self.states[symbol as usize];
-        &states.states[0]
     }
 
     pub fn acc_log(&self) -> u8 {
@@ -248,109 +303,60 @@ impl FSETable {
     /// The normalized probability of `symbol` in this table. `-1` stands for "less than one",
     /// `0` means the table cannot encode `symbol` at all.
     pub(crate) fn symbol_probability(&self, symbol: u8) -> i32 {
-        self.states[symbol as usize].probability
-    }
-
-    /// The table that corresponds to the RLE compression mode of the sequence section:
-    /// every value is `symbol`, so neither the initial state nor any state transition
-    /// takes up bits in the bitstream.
-    ///
-    /// This table has no description that could be written with [`FSETable::write_table`];
-    /// in RLE mode only the symbol itself is written.
-    pub(crate) fn rle(symbol: u8) -> Self {
-        let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
-            states: Vec::new(),
-            probability: 0,
-        });
-        states[symbol as usize] = SymbolStates {
-            states: alloc::vec![State {
-                num_bits: 0,
-                baseline: 0,
-                last_index: 0,
-                index: 0,
-            }],
-            probability: 1,
-        };
-        FSETable::new(states, 1)
+        self.probs[symbol as usize]
     }
 
     pub(crate) fn write_table<V: AsMut<Vec<u8>>>(&self, writer: &mut BitWriter<V>) {
-        writer.write_bits(self.acc_log() - 5, 4);
-        let mut probability_counter = 0usize;
-        let probability_sum = 1 << self.acc_log();
+        write_description(&self.probs, self.acc_log(), writer);
+    }
+}
 
-        let mut prob_idx = 0;
-        while probability_counter < probability_sum {
-            let max_remaining_value = probability_sum - probability_counter + 1;
-            let bits_to_write = max_remaining_value.ilog2() + 1;
-            let low_threshold = ((1 << bits_to_write) - 1) - (max_remaining_value);
-            let mask = (1 << (bits_to_write - 1)) - 1;
+/// Writes the description of a table with the probabilities `probs` (indexed by symbol)
+fn write_description<V: AsMut<Vec<u8>>>(
+    probs: &[i32; 256],
+    acc_log: u8,
+    writer: &mut BitWriter<V>,
+) {
+    writer.write_bits(acc_log - 5, 4);
+    let mut probability_counter = 0usize;
+    let probability_sum = 1 << acc_log;
 
-            let prob = self.states[prob_idx].probability;
-            prob_idx += 1;
-            let value = (prob + 1) as u32;
-            if value < low_threshold as u32 {
-                writer.write_bits(value, bits_to_write as usize - 1);
-            } else if value > mask {
-                writer.write_bits(value + low_threshold as u32, bits_to_write as usize);
-            } else {
-                writer.write_bits(value, bits_to_write as usize);
-            }
+    let mut prob_idx = 0;
+    while probability_counter < probability_sum {
+        let max_remaining_value = probability_sum - probability_counter + 1;
+        let bits_to_write = max_remaining_value.ilog2() + 1;
+        let low_threshold = ((1 << bits_to_write) - 1) - (max_remaining_value);
+        let mask = (1 << (bits_to_write - 1)) - 1;
 
-            if prob == -1 {
-                probability_counter += 1;
-            } else if prob > 0 {
-                probability_counter += prob as usize;
-            } else {
-                let mut zeros = 0u8;
-                while self.states[prob_idx].probability == 0 {
-                    zeros += 1;
-                    prob_idx += 1;
-                    if zeros == 3 {
-                        writer.write_bits(3u8, 2);
-                        zeros = 0;
-                    }
-                }
-                writer.write_bits(zeros, 2);
-            }
+        let prob = probs[prob_idx];
+        prob_idx += 1;
+        let value = (prob + 1) as u32;
+        if value < low_threshold as u32 {
+            writer.write_bits(value, bits_to_write as usize - 1);
+        } else if value > mask {
+            writer.write_bits(value + low_threshold as u32, bits_to_write as usize);
+        } else {
+            writer.write_bits(value, bits_to_write as usize);
         }
-        writer.write_bits(0u8, writer.misaligned());
+
+        if prob == -1 {
+            probability_counter += 1;
+        } else if prob > 0 {
+            probability_counter += prob as usize;
+        } else {
+            let mut zeros = 0u8;
+            while probs[prob_idx] == 0 {
+                zeros += 1;
+                prob_idx += 1;
+                if zeros == 3 {
+                    writer.write_bits(3u8, 2);
+                    zeros = 0;
+                }
+            }
+            writer.write_bits(zeros, 2);
+        }
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct SymbolStates {
-    /// Sorted by baseline to allow easy lookup using an index
-    pub(super) states: Vec<State>,
-    pub(super) probability: i32,
-}
-
-impl SymbolStates {
-    fn get(&self, idx: usize, max_idx: usize) -> &State {
-        let start_search_at = (idx * self.states.len()) / max_idx;
-        self.states[start_search_at..]
-            .iter()
-            .find(|state| state.contains(idx))
-            .unwrap()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct State {
-    /// How many bits the range of this state needs to be encoded as
-    pub(crate) num_bits: u8,
-    /// The first index targeted by this state
-    pub(crate) baseline: usize,
-    /// The last index targeted by this state (baseline + the maximum number with numbits bits allows)
-    pub(crate) last_index: usize,
-    /// Index of this state in the decoding table
-    pub(crate) index: usize,
-}
-
-impl State {
-    fn contains(&self, idx: usize) -> bool {
-        self.baseline <= idx && self.last_index >= idx
-    }
+    writer.write_bits(0u8, writer.misaligned());
 }
 
 pub fn build_table_from_data(
@@ -372,11 +378,19 @@ pub(crate) fn build_table_from_symbol_counts(
     max_log: u8,
     avoid_0_numbit: bool,
 ) -> FSETable {
-    let max_symbol = counts.iter().rposition(|&count| count > 0).unwrap_or(0);
-    build_table_from_counts(&counts[..=max_symbol], max_log, avoid_0_numbit)
+    let mut table = FSETable::empty();
+    table.rebuild_from_counts(counts, max_log, avoid_0_numbit);
+    table
 }
 
-fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
+/// Normalizes `counts` (indexed by symbol, no trailing zeros) into `probs` so they sum up to
+/// `1 << acc_log` and returns `acc_log`
+fn normalize_counts(
+    counts: &[usize],
+    max_log: u8,
+    avoid_0_numbit: bool,
+    probs: &mut [i32; 256],
+) -> u8 {
     let total: usize = counts.iter().sum();
     assert!(total > 0);
     let acc_log = optimal_acc_log(total, counts.len() - 1, max_log);
@@ -390,7 +404,7 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
     );
 
     // Give each symbol its share of the table, rounded to the nearest state but at least one state
-    let mut probs = [0i32; 256];
+    *probs = [0; 256];
     // With only one symbol present a second one is needed to avoid states with 0 bits
     let probs = &mut probs[..counts.len().max(if avoid_0_numbit { 2 } else { 1 })];
     for (prob, &count) in probs.iter_mut().zip(counts) {
@@ -429,7 +443,7 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
         assert!(*second_max <= max);
     }
 
-    build_table_from_probabilities(probs, acc_log)
+    acc_log
 }
 
 /// Chooses the accuracy log for a table encoding `total` symbols up to `max_symbol`,
@@ -443,103 +457,6 @@ fn optimal_acc_log(total: usize, max_symbol: usize, max_log: u8) -> u8 {
     let min_bits = u8::min(total.ilog2() as u8 + 1, max_symbol.max(1).ilog2() as u8 + 2);
     let acc_log = max_log.min(max_bits_src).max(min_bits);
     acc_log.clamp(MIN_ACC_LOG, max_log)
-}
-
-pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSETable {
-    let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
-        states: Vec::new(),
-        probability: 0,
-    });
-
-    // distribute -1 symbols
-    let mut negative_idx = (1 << acc_log) - 1;
-    for (symbol, _prob) in probs
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|prob| prob.1 == -1)
-    {
-        states[symbol].states.push(State {
-            num_bits: acc_log,
-            baseline: 0,
-            last_index: (1 << acc_log) - 1,
-            index: negative_idx,
-        });
-        states[symbol].probability = -1;
-        negative_idx -= 1;
-    }
-
-    // distribute other symbols
-
-    // Setup all needed states per symbol with their respective index
-    let mut idx = 0;
-    for (symbol, prob) in probs.iter().copied().enumerate() {
-        if prob <= 0 {
-            continue;
-        }
-        states[symbol].probability = prob;
-        let states = &mut states[symbol].states;
-        for _ in 0..prob {
-            states.push(State {
-                num_bits: 0,
-                baseline: 0,
-                last_index: 0,
-                index: idx,
-            });
-
-            idx = next_position(idx, 1 << acc_log);
-            while idx > negative_idx {
-                idx = next_position(idx, 1 << acc_log);
-            }
-        }
-        assert_eq!(states.len(), prob as usize);
-    }
-
-    // After all states know their index we can determine the numbits and baselines
-    for (symbol, prob) in probs.iter().copied().enumerate() {
-        if prob <= 0 {
-            continue;
-        }
-        let prob = prob as u32;
-        let state = &mut states[symbol];
-
-        // We process the states in their order in the table
-        state.states.sort_by_key(|l| l.index);
-
-        let prob_log = if prob.is_power_of_two() {
-            prob.ilog2()
-        } else {
-            prob.ilog2() + 1
-        };
-        let rounded_up = 1u32 << prob_log;
-
-        // The lower states target double the amount of indexes -> numbits + 1
-        let double_states = rounded_up - prob;
-        let single_states = prob - double_states;
-        let num_bits = acc_log - prob_log as u8;
-        let mut baseline = (single_states as usize * (1 << (num_bits))) % (1 << acc_log);
-        for (idx, state) in state.states.iter_mut().enumerate() {
-            if (idx as u32) < double_states {
-                let num_bits = num_bits + 1;
-                state.baseline = baseline;
-                state.num_bits = num_bits;
-                state.last_index = baseline + ((1 << num_bits) - 1);
-
-                baseline += 1 << num_bits;
-                baseline %= 1 << acc_log;
-            } else {
-                state.baseline = baseline;
-                state.num_bits = num_bits;
-                state.last_index = baseline + ((1 << num_bits) - 1);
-                baseline += 1 << num_bits;
-            }
-        }
-
-        // For encoding we use the states ordered by the indexes they target
-        state.states.sort_by_key(|l| l.baseline);
-    }
-
-    FSETable::new(states, 1 << acc_log)
 }
 
 /// Calculate the position of the next entry of the table given the current
@@ -565,20 +482,23 @@ const OF_DIST: &[i32] = &[
 ];
 
 pub(crate) fn default_ml_table() -> FSETable {
-    build_table_from_probabilities(ML_DIST, 6)
+    FSETable::from_probabilities(ML_DIST, 6)
 }
 
 pub(crate) fn default_ll_table() -> FSETable {
-    build_table_from_probabilities(LL_DIST, 6)
+    FSETable::from_probabilities(LL_DIST, 6)
 }
 
 pub(crate) fn default_of_table() -> FSETable {
-    build_table_from_probabilities(OF_DIST, 5)
+    FSETable::from_probabilities(OF_DIST, 5)
 }
 
 #[test]
-fn encode_symbol_matches_next_state() {
-    // Compare the constant time encoding with the search over the states for many tables
+fn tables_roundtrip_through_the_decoder() {
+    use crate::bit_io::BitReaderReversed;
+    use crate::fse::{FSEDecoder, FSETable as DecoderTable};
+
+    // Encode random data with many tables and decode it with the decoder's table for the same probabilities
     let mut rng = 0x1234_5678u32;
     let mut random = move || {
         rng ^= rng << 13;
@@ -586,11 +506,11 @@ fn encode_symbol_matches_next_state() {
         rng ^= rng << 5;
         rng
     };
-    let mut tables = alloc::vec![
-        default_ll_table(),
-        default_ml_table(),
-        default_of_table(),
-        FSETable::rle(7)
+    let mut probabilities: Vec<(Vec<i32>, u8)> = alloc::vec![
+        (LL_DIST.to_vec(), 6),
+        (ML_DIST.to_vec(), 6),
+        (OF_DIST.to_vec(), 5),
+        (alloc::vec![0, 0, -1, 3, 2, 2, (1 << 6) - 8], 6),
     ];
     for _ in 0..200 {
         let num_symbols = 2 + random() as usize % 40;
@@ -605,41 +525,62 @@ fn encode_symbol_matches_next_state() {
         if counts.iter().filter(|&&c| c > 0).count() < 2 {
             continue;
         }
-        tables.push(build_table_from_symbol_counts(
-            &counts,
-            6 + (random() % 4) as u8,
-            true,
-        ));
+        let max_log = 6 + (random() % 4) as u8;
+        let max_symbol = counts.iter().rposition(|&c| c > 0).unwrap();
+        let mut probs = [0; 256];
+        let acc_log = normalize_counts(&counts[..=max_symbol], max_log, true, &mut probs);
+        probabilities.push((probs[..=max_symbol].to_vec(), acc_log));
     }
 
-    for table in &tables {
-        let symbols: Vec<u8> = (0..=255u8)
+    for (probs, acc_log) in &probabilities {
+        let table = FSETable::from_probabilities(probs, *acc_log);
+        let symbols: Vec<u8> = (0..probs.len() as u8)
             .filter(|&s| table.symbol_probability(s) != 0)
             .collect();
         let data: Vec<u8> = (0..500)
             .map(|_| symbols[random() as usize % symbols.len()])
             .collect();
 
-        let mut slow = BitWriter::new();
-        let mut state = table.start_state(data[0]);
-        for &symbol in &data[1..] {
-            let next = table.next_state(symbol, state.index);
-            slow.write_bits((state.index - next.baseline) as u64, next.num_bits as usize);
-            state = next;
+        let mut writer = BitWriter::new();
+        let mut state = table.initial_state(data[data.len() - 1]);
+        for &symbol in data[..data.len() - 1].iter().rev() {
+            table.encode_symbol(&mut state, symbol, &mut writer);
         }
-        slow.write_bits(state.index as u64, table.acc_log() as usize);
+        table.flush_state(state, &mut writer);
+        let padding = writer.misaligned();
+        writer.write_bits(1u8, if padding == 0 { 8 } else { padding });
+        let encoded = writer.dump();
 
-        let mut fast = BitWriter::new();
-        let mut state = table.initial_state(data[0]);
-        for &symbol in &data[1..] {
-            table.encode_symbol(&mut state, symbol, &mut fast);
+        let mut decoder_table = DecoderTable::new(255);
+        decoder_table
+            .build_from_probabilities(*acc_log, probs)
+            .unwrap();
+        let mut decoder = FSEDecoder::new(&decoder_table);
+        let mut reader = BitReaderReversed::new(&encoded);
+        // skip the padding
+        let mut skipped = 0;
+        while reader.get_bits(1) == 0 {
+            skipped += 1;
+            assert!(skipped < 8);
         }
-        table.flush_state(state, &mut fast);
-
-        for writer in [&mut slow, &mut fast] {
-            let padding = writer.misaligned();
-            writer.write_bits(0u8, padding);
+        decoder.init_state(&mut reader).unwrap();
+        for (idx, &expected) in data.iter().enumerate() {
+            assert_eq!(decoder.decode_symbol(), expected, "symbol {}", idx);
+            if idx + 1 < data.len() {
+                decoder.update_state(&mut reader);
+            }
         }
-        assert_eq!(slow.dump(), fast.dump());
+        assert_eq!(reader.bits_remaining(), 0);
     }
+}
+
+#[test]
+fn rebuilding_reuses_the_table() {
+    let mut table = FSETable::empty();
+    table.rebuild_from_counts(&[10, 20, 30, 5], 9, true);
+    let capacity = table.state_table.capacity();
+    table.rebuild_from_counts(&[1, 2, 3], 9, true);
+    table.rebuild_rle(3);
+    table.rebuild_from_counts(&[10, 20, 30, 5], 9, true);
+    assert_eq!(table.state_table.capacity(), capacity);
 }
