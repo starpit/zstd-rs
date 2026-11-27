@@ -89,8 +89,27 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         writer: &mut BitWriter<VV>,
         data: &[u8],
     ) {
-        for symbol in data.iter().rev() {
-            let (code, num_bits) = table.codes[*symbol as usize];
+        // A full size table avoids bounds checks when looking up the codes
+        let mut codes = [(0u32, 0u8); 256];
+        codes[..table.codes.len()].copy_from_slice(&table.codes);
+        debug_assert!(codes.iter().all(|&(_, num_bits)| num_bits <= 16));
+
+        // Codes are at most 16 bits long, so 4 of them can be written at once.
+        // The stream is written backwards, so the decoder reads the first symbol first.
+        let mut chunks = data.rchunks_exact(4);
+        for chunk in &mut chunks {
+            let mut bits = 0u64;
+            let mut num_bits = 0;
+            for &symbol in chunk.iter().rev() {
+                let (code, code_bits) = codes[symbol as usize];
+                debug_assert!(code_bits > 0);
+                bits |= (code as u64) << num_bits;
+                num_bits += code_bits as usize;
+            }
+            writer.write_bits(bits, num_bits);
+        }
+        for &symbol in chunks.remainder().iter().rev() {
+            let (code, num_bits) = codes[symbol as usize];
             debug_assert!(num_bits > 0);
             writer.write_bits(code, num_bits as usize);
         }
