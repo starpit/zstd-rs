@@ -66,17 +66,20 @@ impl Params for DoubleFastParams {
     const SEARCH_STRENGTH: u32 = 8;
 }
 
-/// The parameters of the strategies that search hash chains
+/// The parameters of the lazy strategies. They find positions with the row hash match finder of
+/// the reference implementation: the hash table is split into rows of `1 << ROW_LOG` entries,
+/// selected by the hash, and each entry has a tag with 8 more bits of the hash, so the positions
+/// worth comparing can be found without looking at the data.
 trait ChainParams: Params {
-    /// Size of the chain table, which links each position to the previous one with the same hash
-    const CHAIN_LOG: u32;
-    /// Up to `1 << SEARCH_LOG` positions of a chain are compared
+    /// Up to `1 << SEARCH_LOG` positions are compared (at most a row)
     const SEARCH_LOG: u32;
     /// How many positions ahead lazy matching looks for a better match (1 or 2)
     const DEPTH: u32;
+    /// The size of a row (`BOUNDED(4, searchLog, 6)` in the reference implementation)
+    const ROW_LOG: u32;
 }
 
-/// Level 7: `{ windowLog 21, chainLog 19, hashLog 20, searchLog 4, minMatch 5, ZSTD_lazy }`
+/// Level 7: `{ windowLog 21, hashLog 20, searchLog 4, minMatch 5, ZSTD_lazy }`
 struct LazyParams;
 impl Params for LazyParams {
     const WINDOW_LOG: u32 = 21;
@@ -86,12 +89,12 @@ impl Params for LazyParams {
     const SEARCH_STRENGTH: u32 = 8;
 }
 impl ChainParams for LazyParams {
-    const CHAIN_LOG: u32 = 19;
     const SEARCH_LOG: u32 = 4;
     const DEPTH: u32 = 1;
+    const ROW_LOG: u32 = 4;
 }
 
-/// Level 11: `{ windowLog 22, chainLog 21, hashLog 22, searchLog 6, minMatch 5, ZSTD_lazy2 }`
+/// Level 11: `{ windowLog 22, hashLog 22, searchLog 6, minMatch 5, ZSTD_lazy2 }`
 struct Lazy2Params;
 impl Params for Lazy2Params {
     const WINDOW_LOG: u32 = 22;
@@ -101,9 +104,9 @@ impl Params for Lazy2Params {
     const SEARCH_STRENGTH: u32 = 8;
 }
 impl ChainParams for Lazy2Params {
-    const CHAIN_LOG: u32 = 21;
     const SEARCH_LOG: u32 = 6;
     const DEPTH: u32 = 2;
+    const ROW_LOG: u32 = 6;
 }
 
 /// Hashing reads 8 bytes at a time, positions closer than this to the end of a block are not matched
@@ -129,10 +132,11 @@ pub(crate) struct HashMatcher {
     table: Vec<u32>,
     /// Like `table` but for 8 bytes, only used by [`Strategy::DoubleFast`]
     long_table: Vec<u32>,
-    /// Only used by the lazy strategies: at `pos & mask` the previous position with the same hash as `pos`
-    chain_table: Vec<u32>,
-    /// Only used by the lazy strategies: positions from here on are not in the hash chains yet
+    /// Only used by the lazy strategies: positions from here on are not in the rows yet
     next_to_insert: usize,
+    /// Only used by the lazy strategies: the tag of each entry of `table`. The first tag of each row
+    /// is the index of the newest entry of the row instead.
+    tags: Vec<u8>,
     /// Offsets of the two most recent matches, tried first since they are cheap to encode.
     /// These might not be exactly what the encoder's offset history contains, but
     /// they don't need to be, they are only used to look for matches.
@@ -150,8 +154,8 @@ impl HashMatcher {
             // Allocated on reset so only the tables that are needed are allocated
             table: Vec::new(),
             long_table: Vec::new(),
-            chain_table: Vec::new(),
             next_to_insert: 0,
+            tags: Vec::new(),
             recent_offsets: [1, 4],
         }
     }
@@ -168,19 +172,19 @@ impl HashMatcher {
     /// Prepares the matcher for a new frame
     pub(crate) fn reset(&mut self, strategy: Strategy) {
         self.strategy = strategy;
-        let (hash_log, long_hash_log, chain_log) = match strategy {
-            Strategy::Fast => (FastParams::HASH_LOG, FastParams::LONG_HASH_LOG, 0),
+        let (hash_log, long_hash_log, rows) = match strategy {
+            Strategy::Fast => (FastParams::HASH_LOG, FastParams::LONG_HASH_LOG, false),
             Strategy::DoubleFast => (
                 DoubleFastParams::HASH_LOG,
                 DoubleFastParams::LONG_HASH_LOG,
-                0,
+                false,
             ),
-            Strategy::Lazy => (LazyParams::HASH_LOG, 0, LazyParams::CHAIN_LOG),
-            Strategy::Lazy2 => (Lazy2Params::HASH_LOG, 0, Lazy2Params::CHAIN_LOG),
+            Strategy::Lazy => (LazyParams::HASH_LOG, 0, true),
+            Strategy::Lazy2 => (Lazy2Params::HASH_LOG, 0, true),
         };
-        self.chain_table.clear();
-        if chain_log > 0 {
-            self.chain_table.resize(1 << chain_log, 0);
+        self.tags.clear();
+        if rows {
+            self.tags.resize(1 << hash_log, 0);
         }
         self.next_to_insert = 0;
         self.block_start = 0;
@@ -216,12 +220,7 @@ impl HashMatcher {
         if self.filled + min_len > COMPACTION_FACTOR * window_size {
             // Drop what the next block can't refer to anymore. Moving the data to the front is
             // only done once the buffer holds about twice the window, so each byte moves about once.
-            let mut drop = self.block_end.saturating_sub(window_size);
-            if !self.chain_table.is_empty() {
-                // Positions index the chain table modulo its size. Dropping a multiple of it
-                // keeps every position at its slot.
-                drop &= !(self.chain_table.len() - 1);
-            }
+            let drop = self.block_end.saturating_sub(window_size);
             if drop > 0 {
                 self.history.copy_within(drop..self.filled, 0);
                 self.block_start = self.block_start.saturating_sub(drop);
@@ -229,12 +228,7 @@ impl HashMatcher {
                 self.filled -= drop;
                 // Positions before the new start of the history saturate to 0, which is a valid
                 // (if mostly useless) hint.
-                for pos in self
-                    .table
-                    .iter_mut()
-                    .chain(self.long_table.iter_mut())
-                    .chain(self.chain_table.iter_mut())
-                {
+                for pos in self.table.iter_mut().chain(self.long_table.iter_mut()) {
                     *pos = pos.saturating_sub(drop as u32);
                 }
                 self.next_to_insert = self.next_to_insert.saturating_sub(drop);
@@ -271,8 +265,8 @@ impl HashMatcher {
         match self.strategy {
             Strategy::Fast => self.skip_matching_with::<FastParams>(),
             Strategy::DoubleFast => self.skip_matching_with::<DoubleFastParams>(),
-            Strategy::Lazy => self.insert_into_chains::<LazyParams>(self.block_end),
-            Strategy::Lazy2 => self.insert_into_chains::<Lazy2Params>(self.block_end),
+            Strategy::Lazy => self.insert_into_rows::<LazyParams>(self.block_end),
+            Strategy::Lazy2 => self.insert_into_rows::<Lazy2Params>(self.block_end),
         }
     }
 
@@ -314,38 +308,94 @@ impl HashMatcher {
         }
     }
 
-    /// Adds the positions up to `end` (exclusive, as far as they can be hashed) to the hash chains
-    fn insert_into_chains<P: ChainParams>(&mut self, end: usize) {
+    /// The row and tag of the position (in a hash with 8 more bits than rows)
+    #[inline(always)]
+    fn row_and_tag<P: ChainParams>(data: &[u8], pos: usize) -> (usize, u8) {
+        let row_hash_log = P::HASH_LOG - P::ROW_LOG;
+        let prime: u64 = 889523592379;
+        let bytes = read_u64(data, pos) << (64 - 8 * P::HASH_LEN);
+        let hash = (bytes.wrapping_mul(prime) >> (64 - row_hash_log - 8)) as usize;
+        ((hash >> 8) << P::ROW_LOG, hash as u8)
+    }
+
+    /// Adds a position to its row: it replaces the oldest entry (`ZSTD_row_nextIndex`)
+    #[inline(always)]
+    fn insert_into_row<P: ChainParams>(
+        table: &mut [u32],
+        tags: &mut [u8],
+        row: usize,
+        tag: u8,
+        pos: usize,
+    ) {
+        let mask = (1usize << P::ROW_LOG) - 1;
+        // Entry 0 of the tags of a row holds the index of the newest entry, so it is skipped
+        let mut next = (tags[row] as usize).wrapping_sub(1) & mask;
+        if next == 0 {
+            next = mask;
+        }
+        tags[row] = next as u8;
+        tags[row + next] = tag;
+        table[row + next] = pos as u32;
+    }
+
+    /// Adds the positions up to `end` (exclusive, as far as they can be hashed) to their rows
+    fn insert_into_rows<P: ChainParams>(&mut self, end: usize) {
         let end = usize::min(end, self.block_end.saturating_sub(HASH_READ_SIZE));
-        let chain_mask = (1usize << P::CHAIN_LOG) - 1;
         let table = &mut self.table[..1 << P::HASH_LOG];
-        let chain_table = &mut self.chain_table[..1 << P::CHAIN_LOG];
+        let tags = &mut self.tags[..1 << P::HASH_LOG];
         for pos in self.next_to_insert..end {
-            let hash = hash::<P>(&self.history, pos);
-            chain_table[pos & chain_mask] = table[hash];
-            table[hash] = pos as u32;
+            let (row, tag) = Self::row_and_tag::<P>(&self.history, pos);
+            Self::insert_into_row::<P>(table, tags, row, tag, pos);
         }
         self.next_to_insert = usize::max(self.next_to_insert, end);
     }
 
-    /// The longest match for the data at `pos` among the positions in its hash chain
-    /// (`ZSTD_HcFindBestMatch`), as length and offset. The length is 0 if there is none.
+    /// The longest match for the data at `pos` among the positions in its row with the same tag
+    /// (`ZSTD_RowFindBestMatch`), as length and offset. The length is 0 if there is none.
     #[inline(always)]
     fn find_best_match<P: ChainParams>(&mut self, pos: usize) -> (usize, usize) {
-        self.insert_into_chains::<P>(pos);
+        self.insert_into_rows::<P>(pos);
         let window_size = 1usize << P::WINDOW_LOG;
-        let chain_size = 1usize << P::CHAIN_LOG;
+        let entries = 1usize << P::ROW_LOG;
+        let mask = entries - 1;
+        let max_attempts = 1usize << P::SEARCH_LOG.min(P::ROW_LOG);
         let data = &self.history[..self.block_end];
         let end = data.len();
-        let mut candidate = self.table[hash::<P>(data, pos)] as usize;
-        // Chain slots of positions older than this have been reused
-        let oldest_linked = pos.saturating_sub(chain_size);
-        let mut best_len = 3;
-        let mut best_offset = 0;
-        for _ in 0..1 << P::SEARCH_LOG {
+        let table = &mut self.table[..1 << P::HASH_LOG];
+        let tags = &mut self.tags[..1 << P::HASH_LOG];
+        let (row, tag) = Self::row_and_tag::<P>(data, pos);
+        let row_tags = &tags[row..row + entries];
+        let head = row_tags[0] as usize;
+
+        // The candidates with the same tag, from the newest to the oldest. Entry 0 holds the head.
+        let mut matching = tag_matches(row_tags, tag) & !1;
+        // Rotate so that bit 0 is the newest entry, and the others follow by age
+        matching = if head == 0 {
+            matching
+        } else {
+            (matching >> head | matching << (entries - head)) & (u64::MAX >> (64 - entries))
+        };
+        let mut candidates = [0u32; 64];
+        let mut num_candidates = 0;
+        while matching != 0 && num_candidates < max_attempts {
+            let idx = (head + matching.trailing_zeros() as usize) & mask;
+            matching &= matching - 1;
+            let candidate = table[row + idx] as usize;
             if candidate >= pos || pos - candidate >= window_size {
+                // The entries are ordered by age, so all further ones are too old as well
                 break;
             }
+            candidates[num_candidates] = candidate as u32;
+            num_candidates += 1;
+        }
+        // Adding the position now saves an iteration of the next insertion
+        Self::insert_into_row::<P>(table, tags, row, tag, pos);
+        self.next_to_insert = pos + 1;
+
+        let mut best_len = 3;
+        let mut best_offset = 0;
+        for &candidate in &candidates[..num_candidates] {
+            let candidate = candidate as usize;
             // Only a match longer than the best so far is interesting, so check that byte first
             if pos + best_len < end && data[candidate + best_len] == data[pos + best_len] {
                 let len = common_prefix_len(data, candidate, pos);
@@ -353,15 +403,10 @@ impl HashMatcher {
                     best_len = len;
                     best_offset = pos - candidate;
                     if pos + len == end {
-                        // Nothing can be longer
                         break;
                     }
                 }
             }
-            if candidate <= oldest_linked {
-                break;
-            }
-            candidate = self.chain_table[candidate & (chain_size - 1)] as usize;
         }
         if best_len >= 4 {
             (best_len, best_offset)
@@ -690,6 +735,23 @@ impl SequenceSink for BlockSequences {
     }
 }
 
+/// Bit `i` is set if `tags[i] == tag`, for up to 64 tags (a multiple of 8). Compares 8 tags at once.
+#[inline(always)]
+fn tag_matches(tags: &[u8], tag: u8) -> u64 {
+    const LOW_7_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let broadcast = u64::from_ne_bytes([tag; 8]);
+    let mut matches = 0;
+    for (chunk_idx, chunk) in tags.chunks_exact(8).enumerate() {
+        let difference = u64::from_le_bytes(chunk.try_into().unwrap()) ^ broadcast;
+        // The high bit of each byte is set exactly if the byte is zero
+        let zero = !(((difference & LOW_7_BITS) + LOW_7_BITS) | difference | LOW_7_BITS);
+        // Moves the high bit of byte i to bit 56 + i, which the shift then turns into bit i
+        let bits = (zero >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        matches |= bits << (8 * chunk_idx);
+    }
+    matches
+}
+
 /// Grows a match of `len` bytes between `candidate` and `pos` towards the front,
 /// as long as the bytes before both match and are not already covered by a sequence.
 ///
@@ -851,6 +913,31 @@ mod tests {
             let zeros = vec![0u8; 100_000];
             let triples = roundtrip(strategy, &[&zeros]);
             assert_eq!(triples, vec![(1, 1, 99_999)]);
+        }
+    }
+
+    #[test]
+    fn tag_matches_finds_all_equal_tags() {
+        let mut state = 0x1234_5678u32;
+        for len in [8, 16, 64] {
+            for _ in 0..1000 {
+                let tags: Vec<u8> = (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        (state % 4) as u8 * 85
+                    })
+                    .collect();
+                for tag in [0, 85, 170, 255, 1] {
+                    let expected = tags
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &t)| t == tag)
+                        .fold(0u64, |mask, (idx, _)| mask | 1 << idx);
+                    assert_eq!(tag_matches(&tags, tag), expected);
+                }
+            }
         }
     }
 
