@@ -644,7 +644,12 @@ impl Drop for RingBuffer {
 ///
 /// The chunk size is not part of the contract and may change depending on the target platform.
 ///
-/// If that isn't possible we just fall back to ptr::copy_nonoverlapping
+/// If that isn't possible, copies of up to 16 bytes are done exactly with a few reads and writes,
+/// longer ones fall back to ptr::copy_nonoverlapping.
+///
+/// # Safety
+/// `src` must be valid for reads and `dst` valid for writes of their respective lengths, both must be
+/// at least `copy_at_least` long, and the two ranges must not overlap.
 #[inline(always)]
 unsafe fn copy_bytes_overshooting(
     src: (*const u8, usize),
@@ -681,6 +686,26 @@ unsafe fn copy_bytes_overshooting(
                 dst_ptr.write_unaligned(src_ptr.read_unaligned());
                 src_ptr = src_ptr.add(1);
                 dst_ptr = dst_ptr.add(1);
+            }
+        } else if copy_at_least <= 16 {
+            // Short copies without room to overshoot, e.g. matches with a small offset.
+            // Copy exactly: the first and the last bytes with two (possibly overlapping) reads
+            // and writes, instead of calling memcpy.
+            let n = copy_at_least;
+            if n >= 8 {
+                let head = src.0.cast::<u64>().read_unaligned();
+                let tail = src.0.add(n - 8).cast::<u64>().read_unaligned();
+                dst.0.cast::<u64>().write_unaligned(head);
+                dst.0.add(n - 8).cast::<u64>().write_unaligned(tail);
+            } else if n >= 4 {
+                let head = src.0.cast::<u32>().read_unaligned();
+                let tail = src.0.add(n - 4).cast::<u32>().read_unaligned();
+                dst.0.cast::<u32>().write_unaligned(head);
+                dst.0.add(n - 4).cast::<u32>().write_unaligned(tail);
+            } else {
+                for idx in 0..n {
+                    dst.0.add(idx).write(src.0.add(idx).read());
+                }
             }
         } else {
             // Fall back to standard memcopy
