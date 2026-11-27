@@ -25,7 +25,7 @@ else
     git -C "$repo" worktree add --quiet --detach "$worktree"
     git -C "$worktree" checkout --quiet --orphan gh-pages
 fi
-git -C "$worktree" rm -rq --ignore-unmatch . >/dev/null
+git -C "$worktree" rm -rqf --ignore-unmatch . >/dev/null
 cp -R "$repo/site/." "$worktree/"
 # Serve the files as they are, without Jekyll
 touch "$worktree/.nojekyll"
