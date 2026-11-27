@@ -151,10 +151,16 @@ impl FSETable {
     pub fn build_decoder(&mut self, source: &[u8], max_log: u8) -> Result<usize, FSETableError> {
         self.accuracy_log = 0;
 
-        let bytes_read = self.read_probabilities(source, max_log)?;
-        self.build_decoding_table()?;
-
-        Ok(bytes_read)
+        let result = self
+            .read_probabilities(source, max_log)
+            .and_then(|bytes_read| self.build_decoding_table().map(|()| bytes_read));
+        if result.is_err() {
+            // Leave the table unusable (accuracy log 0) instead of half built, so a later block
+            // that repeats it fails cleanly
+            self.accuracy_log = 0;
+            self.decode.clear();
+        }
+        result
     }
 
     /// Given the provided accuracy log, build a decoding table from that log.
@@ -177,7 +183,12 @@ impl FSETable {
         self.symbol_probabilities.clear();
         self.symbol_probabilities.extend_from_slice(probs);
         self.accuracy_log = acc_log;
-        self.build_decoding_table()
+        let result = self.build_decoding_table();
+        if result.is_err() {
+            // Don't let a later call with the same probabilities reuse a broken table
+            self.decode.clear();
+        }
+        result
     }
 
     /// Build the actual decoding table after probabilities have been read into the table.
@@ -189,13 +200,24 @@ impl FSETable {
             });
         }
 
-        self.decode.clear();
-
         let table_size = 1 << self.accuracy_log;
-        if self.decode.len() < table_size {
-            self.decode.reserve(table_size - self.decode.len());
+        // Every entry is overwritten below if the probabilities add up to the table size.
+        // read_probabilities checks that, build_from_probabilities only here.
+        let probability_sum: u32 = self
+            .symbol_probabilities
+            .iter()
+            .map(|&prob| prob.unsigned_abs())
+            .sum();
+        if probability_sum != table_size as u32
+            || self.symbol_probabilities.iter().any(|&prob| prob < -1)
+        {
+            return Err(FSETableError::ProbabilityCounterMismatch {
+                got: probability_sum,
+                expected_sum: table_size as u32,
+                symbol_probabilities: self.symbol_probabilities.clone(),
+            });
         }
-        //fill with dummy entries
+        // So the old contents can stay, only new entries need a value
         self.decode.resize(
             table_size,
             Entry {
@@ -252,9 +274,8 @@ impl FSETable {
         let accuracy_log = self.accuracy_log as u32;
         for entry in &mut self.decode[..negative_idx] {
             let state_number = &mut self.symbol_counter[entry.symbol as usize];
-            // Only 0 for probabilities that don't add up (which the public
-            // build_from_probabilities doesn't reject): build a useless table instead of panicking
-            let state = (*state_number).max(1);
+            // Entries below negative_idx all belong to symbols with a probability of at least 1
+            let state = *state_number;
             let num_bits = accuracy_log - state.ilog2();
             entry.num_bits = num_bits as u8;
             entry.base_line = (state << num_bits) - table_size as u32;
@@ -466,4 +487,26 @@ fn baselines_match_the_slice_calculation() {
             assert_eq!((entry.base_line, entry.num_bits), expected, "{:?}", probs);
         }
     }
+}
+
+#[test]
+fn probabilities_that_dont_fill_the_table_are_rejected() {
+    let mut table = FSETable::new(255);
+    // Too few, too many, and less than -1
+    for probs in [&[10, 10][..], &[30, 3][..], &[34, -2][..], &[0, 0][..]] {
+        assert!(
+            table.build_from_probabilities(5, probs).is_err(),
+            "{:?}",
+            probs
+        );
+        // also when asked again, nothing is reused
+        assert!(
+            table.build_from_probabilities(5, probs).is_err(),
+            "{:?}",
+            probs
+        );
+    }
+    // A valid table can still be built afterwards
+    table.build_from_probabilities(5, &[30, 1, -1]).unwrap();
+    assert_eq!(table.decode.len(), 32);
 }
