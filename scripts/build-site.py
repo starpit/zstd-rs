@@ -92,6 +92,14 @@ def main():
             "stack": [stack_runs.get(c["commit"]) for c in stack],
         }
 
+    # Commits at the end that no machine measured (like the ones adding the benchmarks and this
+    # site) are not part of the story
+    measured = [i for i, c in enumerate(stack) if any(m["stack"][i] for m in machines.values())]
+    keep = measured[-1] + 1 if measured else len(stack)
+    stack = stack[:keep]
+    for m in machines.values():
+        m["stack"] = m["stack"][:keep]
+
     data = {
         # Links commits to GitHub if set, e.g. SITE_REPO_URL=https://github.com/<owner>/zstd-rs
         "repo_url": os.environ.get("SITE_REPO_URL"),

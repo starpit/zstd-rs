@@ -41,13 +41,20 @@ function fmt(value, digits) {
   return value.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 }
 
-function niceMax(max) {
-  if (!(max > 0)) return 1;
-  const exp = Math.pow(10, Math.floor(Math.log10(max)));
-  for (const step of [1, 2, 2.5, 5, 10]) {
-    if (step * exp >= max) return step * exp;
-  }
-  return 10 * exp;
+/** Round axis ticks from 0 to at least `max`: about four steps of 1, 2, 2.5 or 5 times a power of ten */
+function niceTicks(max) {
+  if (!(max > 0)) return [0, 1];
+  const rough = max / 4;
+  const exp = Math.pow(10, Math.floor(Math.log10(rough)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * exp).find((s) => s >= rough);
+  const ticks = [];
+  for (let v = 0; v < max + step * 0.999; v += step) ticks.push(v);
+  return ticks;
+}
+
+/** Axis ticks: whole numbers in full (with separators), one decimal only where a step needs it */
+function tickFormat(value) {
+  return value.toLocaleString("en-US", { maximumFractionDigits: Number.isInteger(value) ? 0 : 1 });
 }
 
 function pct(value) {
@@ -114,14 +121,14 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
   figure.append(legend(series, "bar"));
   const W = 520, H = 250, left = 52, right = 8, top = 22, bottom = 30;
   const plotW = W - left - right, plotH = H - top - bottom;
-  const max = niceMax(Math.max(...all) * 1.12);
+  const ticks = niceTicks(Math.max(...all) * 1.1);
+  const max = ticks[ticks.length - 1];
   const y = (v) => top + plotH - (v / max) * plotH;
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });
-  for (let i = 0; i <= 4; i++) {
-    const v = (max * i) / 4;
+  ticks.forEach((v, i) => {
     root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: left, x2: W - right, y1: y(v), y2: y(v) }));
-    root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, format(v)));
-  }
+    root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, tickFormat(v)));
+  });
   const groupW = plotW / categories.length;
   const barW = Math.min(24, (groupW - 20) / series.length - 2);
   categories.forEach((category, c) => {
@@ -173,15 +180,15 @@ function lineChart(figure, { title, subtitle, series, format, unit }) {
   figure.append(legend(series, "line"));
   const W = 1100, H = 300, left = 56, right = 110, top = 14, bottom = 34;
   const plotW = W - left - right, plotH = H - top - bottom;
-  const max = niceMax(Math.max(...all) * 1.08);
+  const ticks = niceTicks(Math.max(...all) * 1.04);
+  const max = ticks[ticks.length - 1];
   const x = (i) => left + (commits.length === 1 ? plotW / 2 : (i / (commits.length - 1)) * plotW);
   const y = (v) => top + plotH - (v / max) * plotH;
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });
-  for (let i = 0; i <= 4; i++) {
-    const v = (max * i) / 4;
+  ticks.forEach((v, i) => {
     root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: left, x2: W - right, y1: y(v), y2: y(v) }));
-    root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, format(v)));
-  }
+    root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, tickFormat(v)));
+  });
   const tickEvery = Math.max(1, Math.ceil(commits.length / 16));
   commits.forEach((_, i) => {
     if (i % tickEvery === 0 || i === commits.length - 1) {
