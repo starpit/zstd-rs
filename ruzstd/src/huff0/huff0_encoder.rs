@@ -170,27 +170,18 @@ impl HuffmanTable {
         Self::build_from_counts(&counts[..=max as usize])
     }
 
+    /// Builds a table from how often each symbol occurs (indexed by symbol).
+    /// At least two symbols need to occur.
     pub fn build_from_counts(counts: &[usize]) -> Self {
         assert!(counts.len() <= 256);
-        let zeros = counts.iter().filter(|x| **x == 0).count();
-        let mut weights = distribute_weights(counts.len() - zeros);
-        let limit = weights.len().ilog2() as usize + 2;
-        redistribute_weights(&mut weights, limit);
-
-        weights.reverse();
-        let mut counts_sorted = counts.iter().enumerate().collect::<Vec<_>>();
-        counts_sorted.sort_by_key(|(_, c1)| *c1);
-
-        let mut weights_distributed = alloc::vec![0; counts.len()];
-        for (idx, count) in counts_sorted {
-            if *count == 0 {
-                weights_distributed[idx] = 0;
-            } else {
-                weights_distributed[idx] = weights.pop().unwrap();
-            }
-        }
-
-        Self::build_from_weights(&weights_distributed)
+        let lengths = code_lengths(counts, MAX_CODE_LEN);
+        let max_len = lengths.iter().copied().max().unwrap();
+        // A code of length `len` corresponds to weight `max_len + 1 - len`, unused symbols have weight 0
+        let weights: Vec<usize> = lengths
+            .iter()
+            .map(|&len| if len == 0 { 0 } else { max_len + 1 - len })
+            .collect();
+        Self::build_from_weights(&weights)
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {
@@ -291,157 +282,119 @@ fn huffman() {
     assert_eq!(table.codes[5], (1, 4));
 }
 
-/// Distributes weights that add up to a clean power of two
-fn distribute_weights(amount: usize) -> Vec<usize> {
-    assert!(amount >= 2);
-    assert!(amount <= 256);
-    let mut weights = Vec::new();
+/// The longest code the format allows
+const MAX_CODE_LEN: usize = 11;
 
-    // This is the trivial power of two we always need
-    weights.push(1);
-    weights.push(1);
+/// Computes the lengths of the codes of a Huffman code for the symbols in `counts` (indexed by symbol),
+/// where no code is longer than `max_len`. Symbols that don't occur get length 0.
+///
+/// The resulting code is complete (`sum(2^-len) == 1`), which the format requires.
+fn code_lengths(counts: &[usize], max_len: usize) -> Vec<usize> {
+    // Symbols that occur, the least frequent first. Ties are broken by symbol to keep this deterministic.
+    let mut symbols: Vec<usize> = (0..counts.len()).filter(|&s| counts[s] > 0).collect();
+    symbols.sort_by_key(|&s| (counts[s], s));
+    let n = symbols.len();
+    assert!(n >= 2, "a huffman code needs at least two symbols");
+    assert!(n <= 1 << max_len);
 
-    // This is the weight we are adding right now
-    let mut target_weight = 1;
-    // Counts how many times we have added weights
-    let mut weight_counter = 2;
-
-    // We always add a power of 2 new weights so that the weights that we add equal
-    // the weights are already in the vec if raised to the power of two.
-    // This means we double the weights in the vec -> results in a new power of two
-    //
-    // Example: [1, 1]      -> [1,1,2]       (2^1 + 2^1 == 2^2)
-    //
-    // Example: [1, 1]      -> [1,1,1,1]     (2^1 + 2^1 == 2^1 + 2^1)
-    //          [1,1,1,1]   -> [1,1,1,1,3]   (2^1 + 2^1 + 2^1 + 2^1 == 2^3)
-    while weights.len() < amount {
-        let mut add_new = 1 << (weight_counter - target_weight);
-        let available_space = amount - weights.len();
-
-        // If the amount of new weights needed to get to the next power of two would exceed amount
-        // We instead add 1 of a bigger weight and start the cycle again
-        if add_new > available_space {
-            // TODO we could maybe instead do this until add_new <= available_space?
-            //  target_weight += 1
-            //  add_new /= 2
-            target_weight = weight_counter;
-            add_new = 1;
+    // Build the Huffman tree. Nodes 0..n are the leaves in the order of `symbols`, the inner nodes
+    // are created in order of non-decreasing weight. So the lightest node not used yet is always
+    // either the next leaf or the next inner node.
+    let mut weight: Vec<usize> = symbols.iter().map(|&s| counts[s]).collect();
+    let mut parent = alloc::vec![0; 2 * n - 1];
+    let mut next_leaf = 0;
+    let mut next_inner = n;
+    for node in n..2 * n - 1 {
+        let mut node_weight = 0;
+        for _ in 0..2 {
+            let take_leaf =
+                next_leaf < n && (next_inner == node || weight[next_leaf] <= weight[next_inner]);
+            let child = if take_leaf {
+                next_leaf += 1;
+                next_leaf - 1
+            } else {
+                next_inner += 1;
+                next_inner - 1
+            };
+            parent[child] = node;
+            node_weight += weight[child];
         }
-
-        for _ in 0..add_new {
-            weights.push(target_weight);
-        }
-        weight_counter += 1;
+        weight.push(node_weight);
     }
 
-    assert_eq!(amount, weights.len());
-
-    weights
-}
-
-/// Sometimes distribute_weights generates weights that require too many bits to encode
-/// This redistributes the weights to have less variance by raising the lower weights while still maintaining the
-/// required attributes of the weight distribution
-fn redistribute_weights(weights: &mut [usize], max_num_bits: usize) {
-    let weight_sum_log = weights
-        .iter()
-        .copied()
-        .map(|x| 1 << x)
-        .sum::<usize>()
-        .ilog2() as usize;
-
-    // Nothing needs to be done, this is already fine
-    if weight_sum_log < max_num_bits {
-        return;
+    // The root is the last node and parents come after their children,
+    // so going backwards visits every parent before its children.
+    let root = 2 * n - 2;
+    let mut depth = alloc::vec![0; 2 * n - 1];
+    for node in (0..root).rev() {
+        depth[node] = depth[parent[node]] + 1;
     }
 
-    // We need to decrease the weight difference by the difference between weight_sum_log and max_num_bits
-    let decrease_weights_by = weight_sum_log - max_num_bits + 1;
-
-    // To do that we raise the lower weights up by that difference, recording how much weight we added in the process
-    let mut added_weights = 0;
-    for weight in weights.iter_mut() {
-        if *weight < decrease_weights_by {
-            for add in *weight..decrease_weights_by {
-                added_weights += 1 << add;
-            }
-            *weight = decrease_weights_by;
-        }
+    // Codes that are too long are cut to max_len, which oversubscribes the code.
+    // `kraft_sum` measures that: it is exactly `1 << max_len` for a complete code.
+    let kraft = |len: usize| 1usize << (max_len - len);
+    let target = 1usize << max_len;
+    let mut lens: Vec<usize> = depth[..n].iter().map(|&d| d.min(max_len)).collect();
+    let mut kraft_sum: usize = lens.iter().map(|&len| kraft(len)).sum();
+    // Make the longest codes that can still grow one longer, they cost the least bits.
+    // Among those the least frequent symbol is picked.
+    while kraft_sum > target {
+        let idx = (0..n)
+            .filter(|&idx| lens[idx] < max_len)
+            .max_by_key(|&idx| (lens[idx], core::cmp::Reverse(idx)))
+            .unwrap();
+        kraft_sum -= kraft(lens[idx]) / 2;
+        lens[idx] += 1;
+    }
+    // This might have freed more room than needed, give it to the most frequent symbols that fit.
+    // There always is one: kraft_sum and target are multiples of the kraft value of the longest code.
+    while kraft_sum < target {
+        let room = target - kraft_sum;
+        let idx = (0..n)
+            .rev()
+            .find(|&idx| lens[idx] > 1 && kraft(lens[idx]) <= room)
+            .unwrap();
+        kraft_sum += kraft(lens[idx]);
+        lens[idx] -= 1;
     }
 
-    // Then we reduce weights until the added weights are equaled out
-    while added_weights > 0 {
-        // Find the highest weight that is still lower or equal to the added weight
-        let mut current_idx = 0;
-        let mut current_weight = 0;
-        for (idx, weight) in weights.iter().copied().enumerate() {
-            if 1 << (weight - 1) > added_weights {
-                break;
-            }
-            if weight > current_weight {
-                current_weight = weight;
-                current_idx = idx;
-            }
-        }
-
-        // Reduce that weight by 1
-        added_weights -= 1 << (current_weight - 1);
-        weights[current_idx] -= 1;
+    let mut lengths = alloc::vec![0; counts.len()];
+    for (&symbol, &len) in symbols.iter().zip(&lens) {
+        lengths[symbol] = len;
     }
-
-    // At the end we normalize the weights so that they start at 1 again
-    if weights[0] > 1 {
-        let offset = weights[0] - 1;
-        for weight in weights.iter_mut() {
-            *weight -= offset;
-        }
-    }
+    debug_assert_eq!(
+        lengths
+            .iter()
+            .filter(|&&len| len > 0)
+            .map(|&len| 1usize << (max_len - len))
+            .sum::<usize>(),
+        1 << max_len,
+        "incomplete huffman code"
+    );
+    lengths
 }
 
 #[test]
-fn weights() {
-    // assert_eq!(distribute_weights(5).as_slice(), &[1, 1, 2, 3, 4]);
-    for amount in 2..=256 {
-        let mut weights = distribute_weights(amount);
-        assert_eq!(weights.len(), amount);
-        let sum = weights
-            .iter()
-            .copied()
-            .map(|weight| 1 << weight)
-            .sum::<usize>();
-        assert!(sum.is_power_of_two());
-
-        for num_bit_limit in (amount.ilog2() as usize + 1)..=11 {
-            redistribute_weights(&mut weights, num_bit_limit);
-            let sum = weights
-                .iter()
-                .copied()
-                .map(|weight| 1 << weight)
-                .sum::<usize>();
-            assert!(sum.is_power_of_two());
-            assert!(
-                sum.ilog2() <= 11,
-                "Max bits too big: sum: {} {weights:?}",
-                sum
-            );
-
-            let codes = HuffmanTable::build_from_weights(&weights).codes;
-            for (code, num_bits) in codes.iter().copied() {
-                for (code2, num_bits2) in codes.iter().copied() {
-                    if num_bits == 0 || num_bits2 == 0 || (code, num_bits) == (code2, num_bits2) {
-                        continue;
-                    }
-                    if num_bits <= num_bits2 {
-                        let code2_shifted = code2 >> (num_bits2 - num_bits);
-                        assert_ne!(
-                            code, code2_shifted,
-                            "{code:b},{num_bits:} is prefix of {code2:b},{num_bits2:}"
-                        );
-                    }
-                }
-            }
+fn code_lengths_are_limited_and_complete() {
+    // Fibonacci counts produce the deepest possible tree
+    let mut counts = alloc::vec![1usize, 1];
+    while counts.len() < 40 {
+        counts.push(counts[counts.len() - 1] + counts[counts.len() - 2]);
+    }
+    for max_len in 6..=MAX_CODE_LEN {
+        for num_symbols in 2..counts.len() {
+            let lengths = code_lengths(&counts[..num_symbols], max_len);
+            assert!(lengths.iter().all(|&len| len >= 1 && len <= max_len));
+            let kraft: usize = lengths.iter().map(|&len| 1 << (max_len - len)).sum();
+            assert_eq!(kraft, 1 << max_len);
+            // more frequent symbols never get longer codes
+            assert!(lengths.windows(2).all(|w| w[0] >= w[1]));
         }
     }
+
+    // Without the need to limit, the lengths are those of a regular Huffman code
+    assert_eq!(code_lengths(&[1, 1, 2, 4], 11), alloc::vec![3, 3, 2, 1]);
+    assert_eq!(code_lengths(&[5, 0, 5], 11), alloc::vec![1, 0, 1]);
 }
 
 #[test]
@@ -476,7 +429,7 @@ fn from_data() {
     let counts = &[3, 0, 4, 1, 5];
     let table = HuffmanTable::build_from_counts(counts).codes;
 
-    let data = &[0, 2, 4, 4, 0, 3, 2, 2, 0, 2];
+    let data = &[0, 2, 4, 4, 0, 3, 2, 2, 0, 2, 4, 4, 4];
     let table2 = HuffmanTable::build_from_data(data).codes;
 
     assert_eq!(table, table2);

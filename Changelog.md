@@ -4,6 +4,7 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Build actual (length limited) Huffman codes for compressed literals instead of a fixed code shape
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences
