@@ -271,69 +271,78 @@ impl
 /// before you get a functional number.
 #[inline(always)]
 pub(crate) fn do_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
-    let actual_offset = if lit_len > 0 {
-        match offset_value {
-            1..=3 => scratch[offset_value as usize - 1],
-            _ => {
-                //new offset
-                offset_value - 3
-            }
-        }
-    } else {
-        match offset_value {
-            1..=2 => scratch[offset_value as usize],
-            // A malformed dictionary can seed scratch[0] with 0; saturate so this
-            // resolves to 0 (rejected upstream as ZeroOffset) instead of
-            // underflowing. See #115.
-            3 => scratch[0].saturating_sub(1),
-            _ => {
-                //new offset
-                offset_value - 3
-            }
-        }
-    };
-
-    //update history
-    if lit_len > 0 {
-        match offset_value {
-            1 => {
-                //nothing
-            }
-            2 => {
-                scratch[1] = scratch[0];
-                scratch[0] = actual_offset;
-            }
-            _ => {
-                scratch[2] = scratch[1];
-                scratch[1] = scratch[0];
-                scratch[0] = actual_offset;
-            }
-        }
-    } else {
-        match offset_value {
-            1 => {
-                scratch[1] = scratch[0];
-                scratch[0] = actual_offset;
-            }
-            2 => {
-                scratch[2] = scratch[1];
-                scratch[1] = scratch[0];
-                scratch[0] = actual_offset;
-            }
-            _ => {
-                scratch[2] = scratch[1];
-                scratch[1] = scratch[0];
-                scratch[0] = actual_offset;
-            }
-        }
+    if offset_value > 3 {
+        // A new offset, the common case
+        let actual_offset = offset_value - 3;
+        scratch[2] = scratch[1];
+        scratch[1] = scratch[0];
+        scratch[0] = actual_offset;
+        return actual_offset;
     }
-
+    // A repeat offset. Without literals, the repeat offsets are shifted by one: 1 means the
+    // second most recent offset, 2 the third and 3 the most recent minus one.
+    let idx = (offset_value - 1 + u32::from(lit_len == 0)) as usize;
+    let actual_offset = match idx {
+        0..=2 => scratch[idx],
+        // A malformed dictionary can seed scratch[0] with 0; saturate so this
+        // resolves to 0 (rejected upstream as ZeroOffset) instead of
+        // underflowing. See #115.
+        _ => scratch[0].saturating_sub(1),
+    };
+    // The offset used moves to the front
+    if idx != 0 {
+        if idx != 1 {
+            scratch[2] = scratch[1];
+        }
+        scratch[1] = scratch[0];
+        scratch[0] = actual_offset;
+    }
     actual_offset
 }
 
 #[cfg(test)]
 mod tests {
     use super::do_offset_history;
+
+    /// The rules of the format, written out case by case
+    fn offset_history_reference(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
+        let actual_offset = match (offset_value, lit_len > 0) {
+            (1..=3, true) => scratch[offset_value as usize - 1],
+            (1..=2, false) => scratch[offset_value as usize],
+            (3, false) => scratch[0].saturating_sub(1),
+            _ => offset_value - 3,
+        };
+        match (offset_value, lit_len > 0) {
+            (1, true) => {}
+            (1, false) | (2, true) => {
+                scratch[1] = scratch[0];
+                scratch[0] = actual_offset;
+            }
+            _ => {
+                scratch[2] = scratch[1];
+                scratch[1] = scratch[0];
+                scratch[0] = actual_offset;
+            }
+        }
+        actual_offset
+    }
+
+    #[test]
+    fn offset_history_matches_reference() {
+        for offset_value in 1..8 {
+            for lit_len in 0..3 {
+                for start in [[1, 2, 3], [7, 7, 9], [0, 4, 8], [5, 0, 0]] {
+                    let mut a = start;
+                    let mut b = start;
+                    assert_eq!(
+                        do_offset_history(offset_value, lit_len, &mut a),
+                        offset_history_reference(offset_value, lit_len, &mut b),
+                    );
+                    assert_eq!(a, b, "{offset_value} {lit_len} {start:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn repeat_offset_minus_one_with_zero_history_does_not_underflow() {
