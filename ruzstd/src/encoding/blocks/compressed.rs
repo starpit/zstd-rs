@@ -442,7 +442,38 @@ fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
     }
 }
 
+/// Code, number of extra bits and extra bits of a literal length
+#[inline(always)]
 fn encode_literal_length(len: u32) -> (u8, u32, usize) {
+    // Codes 0-24 cover up to 63, from there on every code covers a power of two
+    if len < 64 {
+        let (code, base, num_bits) = LL_SMALL_CODES[len as usize];
+        (code, len - base, num_bits as usize)
+    } else {
+        debug_assert!(len < 131072);
+        let num_bits = len.ilog2();
+        (
+            (num_bits + 19) as u8,
+            len - (1 << num_bits),
+            num_bits as usize,
+        )
+    }
+}
+
+/// `(code, base, num_bits)` of the literal lengths below 64
+const LL_SMALL_CODES: [(u8, u32, u8); 64] = {
+    let mut table = [(0, 0, 0); 64];
+    let mut len = 0;
+    while len < 64 {
+        let (code, extra, num_bits) = encode_literal_length_reference(len as u32);
+        table[len] = (code, len as u32 - extra, num_bits as u8);
+        len += 1;
+    }
+    table
+};
+
+/// The literal length codes as listed by RFC 8878 section 3.1.1.3.2.1.1
+const fn encode_literal_length_reference(len: u32) -> (u8, u32, usize) {
     match len {
         0..=15 => (len as u8, 0, 0),
         16..=17 => (16, len - 16, 1),
@@ -469,7 +500,41 @@ fn encode_literal_length(len: u32) -> (u8, u32, usize) {
     }
 }
 
+/// Code, number of extra bits and extra bits of a match length
+#[inline(always)]
 fn encode_match_len(len: u32) -> (u8, u32, usize) {
+    debug_assert!(len >= 3);
+    // Codes 0-42 cover up to 130, from there on every code covers a power of two
+    let len_base = len - 3;
+    if len_base < 128 {
+        let (code, base, num_bits) = ML_SMALL_CODES[len_base as usize];
+        (code, len - base, num_bits as usize)
+    } else {
+        debug_assert!(len < 131075);
+        let num_bits = len_base.ilog2();
+        (
+            (num_bits + 36) as u8,
+            len_base - (1 << num_bits),
+            num_bits as usize,
+        )
+    }
+}
+
+/// `(code, base, num_bits)` of the match lengths 3 to 130
+const ML_SMALL_CODES: [(u8, u32, u8); 128] = {
+    let mut table = [(0, 0, 0); 128];
+    let mut len_base = 0;
+    while len_base < 128 {
+        let len = len_base as u32 + 3;
+        let (code, extra, num_bits) = encode_match_len_reference(len);
+        table[len_base] = (code, len - extra, num_bits as u8);
+        len_base += 1;
+    }
+    table
+};
+
+/// The match length codes as listed by RFC 8878 section 3.1.1.3.2.1.1
+const fn encode_match_len_reference(len: u32) -> (u8, u32, usize) {
     match len {
         0..=2 => unreachable!(),
         3..=34 => (len as u8 - 3, 0, 0),
@@ -498,6 +563,7 @@ fn encode_match_len(len: u32) -> (u8, u32, usize) {
     }
 }
 
+#[inline(always)]
 fn encode_offset(len: u32) -> (u8, u32, usize) {
     let log = len.ilog2();
     let lower = len & ((1 << log) - 1);
@@ -586,6 +652,26 @@ fn compress_literals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn length_codes_match_the_reference() {
+        for len in 0..131072 {
+            assert_eq!(
+                encode_literal_length(len),
+                encode_literal_length_reference(len),
+                "literal length {}",
+                len
+            );
+        }
+        for len in 3..131075 {
+            assert_eq!(
+                encode_match_len(len),
+                encode_match_len_reference(len),
+                "match length {}",
+                len
+            );
+        }
+    }
 
     #[test]
     fn offset_values_resolve_to_the_original_offsets() {
