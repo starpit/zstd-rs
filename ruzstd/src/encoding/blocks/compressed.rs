@@ -6,7 +6,7 @@ use crate::{
     decoding::sequence_execution::do_offset_history,
     encoding::frame_compressor::CompressState,
     encoding::{Matcher, Sequence},
-    fse::fse_encoder::{build_table_from_symbol_counts, FSETable, State},
+    fse::fse_encoder::{build_table_from_symbol_counts, FSETable},
     huff0::huff0_encoder,
 };
 
@@ -99,13 +99,14 @@ pub fn compress_block<M: Matcher>(
     } else {
         encode_seqnum(sequences.len(), &mut writer);
 
+        let codes: Vec<SequenceCodes> = sequences.iter().map(SequenceCodes::new).collect();
         let mut ll_counts = [0usize; MAX_LITERAL_LENGTH_CODE as usize + 1];
         let mut ml_counts = [0usize; MAX_MATCH_LENGTH_CODE as usize + 1];
         let mut of_counts = [0usize; MAX_OFFSET_CODE as usize + 1];
-        for seq in &sequences {
-            ll_counts[encode_literal_length(seq.ll).0 as usize] += 1;
-            ml_counts[encode_match_len(seq.ml).0 as usize] += 1;
-            of_counts[encode_offset(seq.of).0 as usize] += 1;
+        for seq in &codes {
+            ll_counts[seq.ll.code as usize] += 1;
+            ml_counts[seq.ml.code as usize] += 1;
+            of_counts[seq.of.code as usize] += 1;
         }
 
         let tables = &state.fse_tables;
@@ -135,7 +136,7 @@ pub fn compress_block<M: Matcher>(
         encode_table(&ml_mode, &mut writer);
 
         encode_sequences(
-            &sequences,
+            &codes,
             &mut writer,
             ll_mode.as_ref(),
             ml_mode.as_ref(),
@@ -321,60 +322,75 @@ fn encode_fse_table_modes(
     mode_to_bits(ll_mode) << 6 | mode_to_bits(of_mode) << 4 | mode_to_bits(ml_mode) << 2
 }
 
+/// The code of a literal length, match length or offset value, and the extra bits that follow it
+#[derive(Clone, Copy)]
+struct Code {
+    code: u8,
+    num_extra_bits: u8,
+    extra_bits: u32,
+}
+
+impl Code {
+    #[inline(always)]
+    fn new((code, extra_bits, num_extra_bits): (u8, u32, usize)) -> Self {
+        Self {
+            code,
+            num_extra_bits: num_extra_bits as u8,
+            extra_bits,
+        }
+    }
+}
+
+/// The codes of a sequence, computed once since they are needed for the statistics and the encoding
+#[derive(Clone, Copy)]
+struct SequenceCodes {
+    ll: Code,
+    ml: Code,
+    of: Code,
+}
+
+impl SequenceCodes {
+    #[inline(always)]
+    fn new(sequence: &crate::blocks::sequence_section::Sequence) -> Self {
+        Self {
+            ll: Code::new(encode_literal_length(sequence.ll)),
+            ml: Code::new(encode_match_len(sequence.ml)),
+            of: Code::new(encode_offset(sequence.of)),
+        }
+    }
+
+    #[inline(always)]
+    fn write_extra_bits(&self, writer: &mut BitWriter<&mut Vec<u8>>) {
+        writer.write_bits(self.ll.extra_bits, self.ll.num_extra_bits as usize);
+        writer.write_bits(self.ml.extra_bits, self.ml.num_extra_bits as usize);
+        writer.write_bits(self.of.extra_bits, self.of.num_extra_bits as usize);
+    }
+}
+
 fn encode_sequences(
-    sequences: &[crate::blocks::sequence_section::Sequence],
+    sequences: &[SequenceCodes],
     writer: &mut BitWriter<&mut Vec<u8>>,
     ll_table: &FSETable,
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
-    let sequence = sequences[sequences.len() - 1];
-    let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-    let (of_code, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-    let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
-    let mut ll_state: &State = ll_table.start_state(ll_code);
-    let mut ml_state: &State = ml_table.start_state(ml_code);
-    let mut of_state: &State = of_table.start_state(of_code);
+    // Encode backwards so the decoder reads the first sequence first.
+    // The last sequence is represented by the initial states.
+    let (last, rest) = sequences.split_last().unwrap();
+    let mut ll_state = ll_table.initial_state(last.ll.code);
+    let mut ml_state = ml_table.initial_state(last.ml.code);
+    let mut of_state = of_table.initial_state(last.of.code);
+    last.write_extra_bits(writer);
 
-    writer.write_bits(ll_add_bits, ll_num_bits);
-    writer.write_bits(ml_add_bits, ml_num_bits);
-    writer.write_bits(of_add_bits, of_num_bits);
-
-    // encode backwards so the decoder reads the first sequence first
-    if sequences.len() > 1 {
-        for sequence in (0..=sequences.len() - 2).rev() {
-            let sequence = sequences[sequence];
-            let (ll_code, ll_add_bits, ll_num_bits) = encode_literal_length(sequence.ll);
-            let (of_code, of_add_bits, of_num_bits) = encode_offset(sequence.of);
-            let (ml_code, ml_add_bits, ml_num_bits) = encode_match_len(sequence.ml);
-
-            {
-                let next = of_table.next_state(of_code, of_state.index);
-                let diff = of_state.index - next.baseline;
-                writer.write_bits(diff as u64, next.num_bits as usize);
-                of_state = next;
-            }
-            {
-                let next = ml_table.next_state(ml_code, ml_state.index);
-                let diff = ml_state.index - next.baseline;
-                writer.write_bits(diff as u64, next.num_bits as usize);
-                ml_state = next;
-            }
-            {
-                let next = ll_table.next_state(ll_code, ll_state.index);
-                let diff = ll_state.index - next.baseline;
-                writer.write_bits(diff as u64, next.num_bits as usize);
-                ll_state = next;
-            }
-
-            writer.write_bits(ll_add_bits, ll_num_bits);
-            writer.write_bits(ml_add_bits, ml_num_bits);
-            writer.write_bits(of_add_bits, of_num_bits);
-        }
+    for sequence in rest.iter().rev() {
+        of_table.encode_symbol(&mut of_state, sequence.of.code, writer);
+        ml_table.encode_symbol(&mut ml_state, sequence.ml.code, writer);
+        ll_table.encode_symbol(&mut ll_state, sequence.ll.code, writer);
+        sequence.write_extra_bits(writer);
     }
-    writer.write_bits(ml_state.index as u64, ml_table.table_size.ilog2() as usize);
-    writer.write_bits(of_state.index as u64, of_table.table_size.ilog2() as usize);
-    writer.write_bits(ll_state.index as u64, ll_table.table_size.ilog2() as usize);
+    ml_table.flush_state(ml_state, writer);
+    of_table.flush_state(of_state, writer);
+    ll_table.flush_state(ll_state, writer);
 
     let bits_to_fill = writer.misaligned();
     if bits_to_fill == 0 {

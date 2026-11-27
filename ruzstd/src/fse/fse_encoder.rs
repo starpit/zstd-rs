@@ -127,9 +127,110 @@ pub struct FSETable {
     pub(super) states: [SymbolStates; 256],
     /// Sum of all states.states.len()
     pub(crate) table_size: usize,
+    /// For [`FSETable::encode_symbol`]: the states of each symbol (as `table_size + index`),
+    /// grouped by symbol and ordered by index within a group
+    state_table: Vec<u16>,
+    /// For [`FSETable::encode_symbol`], indexed by symbol
+    transforms: [SymbolTransform; 256],
+}
+
+/// How to find the bits to write and the next state for a symbol in constant time,
+/// like `FSE_symbolCompressionTransform` of the reference implementation
+#[derive(Debug, Clone, Copy, Default)]
+struct SymbolTransform {
+    /// `(state + delta_nb_bits) >> 16` is the number of bits to write for the state
+    delta_nb_bits: u32,
+    /// Offset of the symbol's states in `state_table`, minus its probability
+    delta_find_state: i32,
 }
 
 impl FSETable {
+    fn new(states: [SymbolStates; 256], table_size: usize) -> Self {
+        let mut table = FSETable {
+            states,
+            table_size,
+            state_table: Vec::new(),
+            transforms: [SymbolTransform::default(); 256],
+        };
+        table.build_transforms();
+        table
+    }
+
+    /// Builds the tables for [`FSETable::encode_symbol`] (`FSE_buildCTable` in the reference implementation)
+    fn build_transforms(&mut self) {
+        let table_size = self.table_size as u32;
+        let acc_log = self.acc_log() as u32;
+        let mut symbol_at = alloc::vec![0u8; self.table_size];
+        for (symbol, states) in self.states.iter().enumerate() {
+            for state in &states.states {
+                symbol_at[state.index] = symbol as u8;
+            }
+        }
+
+        let mut next_slot = [0usize; 256];
+        let mut total = 0i32;
+        for (symbol, states) in self.states.iter().enumerate() {
+            let transform = &mut self.transforms[symbol];
+            match states.probability {
+                0 => {
+                    // Never used, but must not overflow if it is
+                    transform.delta_nb_bits = ((acc_log + 1) << 16).wrapping_sub(table_size);
+                }
+                -1 | 1 => {
+                    transform.delta_nb_bits = (acc_log << 16).wrapping_sub(table_size);
+                    transform.delta_find_state = total - 1;
+                    next_slot[symbol] = total as usize;
+                    total += 1;
+                }
+                probability => {
+                    let probability = probability as u32;
+                    let max_bits_out = acc_log - (probability - 1).ilog2();
+                    let min_state_plus = probability << max_bits_out;
+                    transform.delta_nb_bits = (max_bits_out << 16).wrapping_sub(min_state_plus);
+                    transform.delta_find_state = total - probability as i32;
+                    next_slot[symbol] = total as usize;
+                    total += probability as i32;
+                }
+            }
+        }
+
+        self.state_table = alloc::vec![0; self.table_size];
+        for (index, symbol) in symbol_at.iter().copied().enumerate() {
+            let slot = &mut next_slot[symbol as usize];
+            self.state_table[*slot] = (self.table_size + index) as u16;
+            *slot += 1;
+        }
+    }
+
+    /// The initial state for encoding (backwards) a stream that ends with `symbol`,
+    /// in the representation [`FSETable::encode_symbol`] works with
+    #[inline(always)]
+    pub(crate) fn initial_state(&self, symbol: u8) -> u32 {
+        (self.table_size + self.start_state(symbol).index) as u32
+    }
+
+    /// Writes the bits that lead from the state of `symbol` to the current `state`
+    /// and moves `state` to that state. Equivalent to [`FSETable::next_state`] but in constant time.
+    #[inline(always)]
+    pub(crate) fn encode_symbol<V: AsMut<Vec<u8>>>(
+        &self,
+        state: &mut u32,
+        symbol: u8,
+        writer: &mut BitWriter<V>,
+    ) {
+        let transform = self.transforms[symbol as usize];
+        let num_bits = state.wrapping_add(transform.delta_nb_bits) >> 16;
+        writer.write_bits(*state & ((1 << num_bits) - 1), num_bits as usize);
+        let slot = (*state >> num_bits) as i32 + transform.delta_find_state;
+        *state = self.state_table[slot as usize] as u32;
+    }
+
+    /// Writes the final state, which the decoder reads first
+    #[inline(always)]
+    pub(crate) fn flush_state<V: AsMut<Vec<u8>>>(&self, state: u32, writer: &mut BitWriter<V>) {
+        writer.write_bits(state - self.table_size as u32, self.acc_log() as usize);
+    }
+
     pub(crate) fn next_state(&self, symbol: u8, idx: usize) -> &State {
         let states = &self.states[symbol as usize];
         states.get(idx, self.table_size)
@@ -170,10 +271,7 @@ impl FSETable {
             }],
             probability: 1,
         };
-        FSETable {
-            states,
-            table_size: 1,
-        }
+        FSETable::new(states, 1)
     }
 
     pub(crate) fn write_table<V: AsMut<Vec<u8>>>(&self, writer: &mut BitWriter<V>) {
@@ -283,6 +381,13 @@ fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) 
     assert!(total > 0);
     let acc_log = optimal_acc_log(total, counts.len() - 1, max_log);
     let table_size = 1i64 << acc_log;
+    let used_symbols = counts.iter().filter(|&&count| count > 0).count();
+    assert!(
+        used_symbols as i64 <= table_size,
+        "{} symbols don't fit into a table with accuracy log {}",
+        used_symbols,
+        acc_log
+    );
 
     // Give each symbol its share of the table, rounded to the nearest state but at least one state
     let mut probs = [0i32; 256];
@@ -434,10 +539,7 @@ pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
         state.states.sort_by_key(|l| l.baseline);
     }
 
-    FSETable {
-        table_size: 1 << acc_log,
-        states,
-    }
+    FSETable::new(states, 1 << acc_log)
 }
 
 /// Calculate the position of the next entry of the table given the current
@@ -472,4 +574,72 @@ pub(crate) fn default_ll_table() -> FSETable {
 
 pub(crate) fn default_of_table() -> FSETable {
     build_table_from_probabilities(OF_DIST, 5)
+}
+
+#[test]
+fn encode_symbol_matches_next_state() {
+    // Compare the constant time encoding with the search over the states for many tables
+    let mut rng = 0x1234_5678u32;
+    let mut random = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    let mut tables = alloc::vec![
+        default_ll_table(),
+        default_ml_table(),
+        default_of_table(),
+        FSETable::rle(7)
+    ];
+    for _ in 0..200 {
+        let num_symbols = 2 + random() as usize % 40;
+        let counts: Vec<usize> = (0..num_symbols)
+            .map(|_| match random() % 4 {
+                0 => 0,
+                1 => 1,
+                2 => random() as usize % 10,
+                _ => random() as usize % 1000,
+            })
+            .collect();
+        if counts.iter().filter(|&&c| c > 0).count() < 2 {
+            continue;
+        }
+        tables.push(build_table_from_symbol_counts(
+            &counts,
+            6 + (random() % 4) as u8,
+            true,
+        ));
+    }
+
+    for table in &tables {
+        let symbols: Vec<u8> = (0..=255u8)
+            .filter(|&s| table.symbol_probability(s) != 0)
+            .collect();
+        let data: Vec<u8> = (0..500)
+            .map(|_| symbols[random() as usize % symbols.len()])
+            .collect();
+
+        let mut slow = BitWriter::new();
+        let mut state = table.start_state(data[0]);
+        for &symbol in &data[1..] {
+            let next = table.next_state(symbol, state.index);
+            slow.write_bits((state.index - next.baseline) as u64, next.num_bits as usize);
+            state = next;
+        }
+        slow.write_bits(state.index as u64, table.acc_log() as usize);
+
+        let mut fast = BitWriter::new();
+        let mut state = table.initial_state(data[0]);
+        for &symbol in &data[1..] {
+            table.encode_symbol(&mut state, symbol, &mut fast);
+        }
+        table.flush_state(state, &mut fast);
+
+        for writer in [&mut slow, &mut fast] {
+            let padding = writer.misaligned();
+            writer.write_bits(0u8, padding);
+        }
+        assert_eq!(slow.dump(), fast.dump());
+    }
 }
