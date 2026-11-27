@@ -77,9 +77,8 @@ pub struct HuffmanTable {
     /// to read from the bitstream before checking the table. This
     /// value must be 11 or lower.
     pub max_num_bits: u8,
-    bits: Vec<u8>,
-    bit_ranks: Vec<u32>,
-    rank_indexes: Vec<usize>,
+    /// The number of symbols with a code of each length
+    bit_ranks: [u32; MAX_MAX_NUM_BITS as usize + 1],
     /// In some cases, the list of weights is compressed using FSE compression.
     fse_table: FSETable,
 }
@@ -94,9 +93,7 @@ impl HuffmanTable {
 
             weights: Vec::with_capacity(256),
             max_num_bits: 0,
-            bits: Vec::with_capacity(256),
-            bit_ranks: Vec::with_capacity(11),
-            rank_indexes: Vec::with_capacity(11),
+            bit_ranks: [0; MAX_MAX_NUM_BITS as usize + 1],
             fse_table: FSETable::new(255),
         }
     }
@@ -110,8 +107,7 @@ impl HuffmanTable {
         self.use_double = other.use_double;
         self.weights.extend_from_slice(&other.weights);
         self.max_num_bits = other.max_num_bits;
-        self.bits.extend_from_slice(&other.bits);
-        self.rank_indexes.extend_from_slice(&other.rank_indexes);
+        self.bit_ranks = other.bit_ranks;
         self.fse_table.reinit_from(&other.fse_table);
     }
 
@@ -122,9 +118,7 @@ impl HuffmanTable {
         self.use_double = false;
         self.weights.clear();
         self.max_num_bits = 0;
-        self.bits.clear();
-        self.bit_ranks.clear();
-        self.rank_indexes.clear();
+        self.bit_ranks = [0; MAX_MAX_NUM_BITS as usize + 1];
         self.fse_table.reset();
     }
 
@@ -392,7 +386,7 @@ impl HuffmanTable {
     /// If this fails the table is left empty (`max_num_bits == 0`), so a later treeless
     /// literals section can't use a half built table.
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
-        self.decode.clear();
+        // `decode` is completely overwritten, keeping its length saves filling it twice
         self.decode2.clear();
         self.use_double = false;
 
@@ -567,15 +561,15 @@ impl HuffmanTable {
     fn build_table_from_weights(&mut self) -> Result<(), HuffmanTableError> {
         use HuffmanTableError as err;
 
-        self.bits.clear();
-        self.bits.resize(self.weights.len() + 1, 0);
-
+        // The number of symbols of each weight
+        let mut weight_ranks = [0u32; MAX_MAX_NUM_BITS as usize + 1];
         let mut weight_sum: u32 = 0;
-        for w in &self.weights {
-            if *w > MAX_MAX_NUM_BITS {
-                return Err(err::WeightBiggerThanMaxNumBits { got: *w });
+        for &w in &self.weights {
+            if w > MAX_MAX_NUM_BITS {
+                return Err(err::WeightBiggerThanMaxNumBits { got: w });
             }
-            weight_sum += if *w > 0 { 1_u32 << (*w - 1) } else { 0 };
+            weight_ranks[w as usize] += 1;
+            weight_sum += (1 << w) >> 1;
         }
 
         if weight_sum == 0 {
@@ -590,31 +584,24 @@ impl HuffmanTable {
             return Err(err::LeftoverIsNotAPowerOf2 { got: left_over });
         }
 
+        // The weight of the last symbol, which isn't stored. At most max_bits.
         let last_weight = highest_bit_set(left_over) as u8;
-
-        for symbol in 0..self.weights.len() {
-            let bits = if self.weights[symbol] > 0 {
-                max_bits + 1 - self.weights[symbol]
-            } else {
-                0
-            };
-            self.bits[symbol] = bits;
-        }
-
-        self.bits[self.weights.len()] = max_bits + 1 - last_weight;
-        self.max_num_bits = max_bits;
 
         if max_bits > MAX_MAX_NUM_BITS {
             return Err(err::MaxBitsTooHigh { got: max_bits });
         }
+        self.max_num_bits = max_bits;
+        weight_ranks[last_weight as usize] += 1;
 
-        self.bit_ranks.clear();
-        self.bit_ranks.resize((max_bits + 1) as usize, 0);
-        for num_bits in &self.bits {
-            self.bit_ranks[(*num_bits) as usize] += 1;
+        // A symbol of weight w > 0 has a code of max_bits + 1 - w bits, which covers 2^(w - 1)
+        // entries of the table
+        self.bit_ranks = [0; MAX_MAX_NUM_BITS as usize + 1];
+        self.bit_ranks[0] = weight_ranks[0];
+        for bits in 1..=max_bits {
+            self.bit_ranks[bits as usize] = weight_ranks[(max_bits + 1 - bits) as usize];
         }
 
-        //fill with dummy symbols
+        // Every entry is written below, the old ones can stay
         self.decode.resize(
             1 << self.max_num_bits,
             Entry {
@@ -623,36 +610,34 @@ impl HuffmanTable {
             },
         );
 
-        //starting codes for each rank
-        self.rank_indexes.clear();
-        self.rank_indexes.resize((max_bits + 1) as usize, 0);
-
-        self.rank_indexes[max_bits as usize] = 0;
-        for bits in (1..self.rank_indexes.len() as u8).rev() {
-            self.rank_indexes[bits as usize - 1] = self.rank_indexes[bits as usize]
-                + self.bit_ranks[bits as usize] as usize * (1 << (max_bits - bits));
+        // Where the codes of each length start, the longest first
+        let mut rank_indexes = [0usize; MAX_MAX_NUM_BITS as usize + 1];
+        for bits in (1..=max_bits as usize).rev() {
+            rank_indexes[bits - 1] = rank_indexes[bits]
+                + ((self.bit_ranks[bits] as usize) << (max_bits as usize - bits));
         }
 
         assert!(
-            self.rank_indexes[0] == self.decode.len(),
+            rank_indexes[0] == self.decode.len(),
             "rank_idx[0]: {} should be: {}",
-            self.rank_indexes[0],
+            rank_indexes[0],
             self.decode.len()
         );
 
-        for symbol in 0..self.bits.len() {
-            let bits_for_symbol = self.bits[symbol];
-            if bits_for_symbol != 0 {
-                // allocate code for the symbol and set in the table
-                // a code ignores all max_bits - bits[symbol] bits, so it gets
-                // a range that spans all of those in the decoding table
-                let base_idx = self.rank_indexes[bits_for_symbol as usize];
-                let len = 1 << (max_bits - bits_for_symbol);
-                self.rank_indexes[bits_for_symbol as usize] += len;
-                self.decode[base_idx..base_idx + len].fill(Entry {
-                    num_bits: bits_for_symbol,
+        // Written as u16s, with stores as wide as the range of a symbol (like libzstd)
+        let decode = Entry::as_u16s_mut(&mut self.decode);
+        let weights = self.weights.iter().chain(core::iter::once(&last_weight));
+        for (symbol, &weight) in weights.enumerate() {
+            if weight != 0 {
+                let bits = max_bits + 1 - weight;
+                let len = 1 << (weight - 1);
+                let base_idx = rank_indexes[bits as usize];
+                rank_indexes[bits as usize] += len;
+                let entry = Entry {
+                    num_bits: bits,
                     symbol: symbol as u8,
-                });
+                };
+                fill_entries(&mut decode[base_idx..base_idx + len], entry.to_u16());
             }
         }
 
@@ -690,6 +675,18 @@ impl Entry {
         // SAFETY: an Entry is two bytes without padding, aligned like a u16, and every value of
         // its bytes is a valid u16
         unsafe { core::slice::from_raw_parts(entries.as_ptr().cast::<u16>(), entries.len()) }
+    }
+
+    /// Like [`Entry::as_u16s`], to write entries as `u16`s
+    fn as_u16s_mut(entries: &mut [Entry]) -> &mut [u16] {
+        // SAFETY: as in as_u16s, and every u16 is a valid Entry
+        unsafe {
+            core::slice::from_raw_parts_mut(entries.as_mut_ptr().cast::<u16>(), entries.len())
+        }
+    }
+
+    fn to_u16(self) -> u16 {
+        u16::from_ne_bytes([self.num_bits, self.symbol])
     }
 }
 
@@ -791,6 +788,21 @@ impl DoubleEntry {
 /// fast as one symbol per lookup (slightly slower on high entropy data), with 80% to 90% (text)
 /// up to 17% faster.
 const DOUBLE_TABLE_MIN_SHARE: (usize, usize) = (1, 2);
+
+/// Fills a range of the table, whose length is a power of two
+#[inline(always)]
+fn fill_entries(range: &mut [u16], entry: u16) {
+    match range.len() {
+        1 => range[0] = entry,
+        2 => range.copy_from_slice(&[entry; 2]),
+        4 => range.copy_from_slice(&[entry; 4]),
+        _ => {
+            for chunk in range.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&[entry; 8]);
+            }
+        }
+    }
+}
 
 /// Assert that the provided value is greater than zero, and returns the
 /// 32 - the number of leading zeros
