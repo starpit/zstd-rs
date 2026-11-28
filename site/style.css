@@ -99,7 +99,7 @@ h3 { font-size: 1rem; font-weight: 600; line-height: 1.5; letter-spacing: 0; mar
 .subtitle { margin-bottom: var(--cds-spacing-06, 1.5rem); }
 
 /* ---------- tabs and filters ---------- */
-#tabs { max-width: 40rem; }
+#tabs { width: 100%; max-width: none; }
 .filters-bar { margin-top: var(--cds-spacing-06, 1.5rem); padding: var(--cds-spacing-05, 1rem); background: var(--surface-1); }
 .filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--cds-spacing-05, 1rem) var(--cds-spacing-06, 1.5rem); }
 .filters cds-select { display: inline-block; width: auto; max-width: 100%; flex: 0 1 auto; }
