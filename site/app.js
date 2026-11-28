@@ -15,10 +15,11 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 let data = null;
 const state = { os: "all", machine: null, run: null, input: null, speed: "mb_per_s_median", metric: "mb_per_s_median", frame: "zstd-3" };
 
-/** The implementations compared, each with a fixed color */
+/** The implementations compared, each with a fixed color, in the order of their bars: from the
+ * release, to the commit, to libzstd */
 const IMPLEMENTATIONS = {
-  ruzstd: { color: SERIES[0], name: (run) => `ruzstd ${run ? run.commit.slice(0, 7) : ""}`.trim() },
   "ruzstd-release": { color: SERIES[2], name: (run) => `ruzstd ${run && run.release ? run.release : "release"} (crates.io)` },
+  ruzstd: { color: SERIES[0], name: (run) => `ruzstd ${run ? run.commit.slice(0, 7) : ""}`.trim() },
   zstd: { color: SERIES[1], name: () => "libzstd" },
 };
 
