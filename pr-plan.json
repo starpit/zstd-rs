@@ -183,6 +183,15 @@
       "commits": ["5d69e68"]
     },
     {
+      "id": "D9",
+      "track": "decoder",
+      "title": "Decoder: a branch for new offsets where repeat offsets are rare",
+      "status": "hold",
+      "summary": "Like libzstd, a branch for new offsets instead of the selects for repeat offsets (about 20 instructions per sequence on x86-64), but only in blocks where the offset table says at most 1/16 of the offsets are repeat offsets: elsewhere the branch is mispredicted too often. On the Xeon decoding is 4% faster (geomean), 5-15% on text.",
+      "depends_on": ["D8"],
+      "commits": ["fd40663"]
+    },
+    {
       "id": "B1",
       "track": "bench",
       "title": "A benchmark suite against libzstd and the latest release",
