@@ -62,12 +62,12 @@
 
   <section class="notes" id="decode-status">
     <h2>Decoding: where it stands</h2>
-    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>. The numbers come from the chosen
-      run of the suite, see the decompression charts above.</p>
+    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>, measured on an Apple M5. The numbers
+      below come from the chosen machine and run, see the decompression charts above.</p>
     <div class="card wide" id="decode-headline"></div>
 
     <h3>What got it there</h3>
-    <p class="lede">All are in the commit list below. Each is modeled on what libzstd does:</p>
+    <p class="lede">All are in the pull requests below. Each is modeled on what libzstd does:</p>
     <ul>
       <li><strong>Writing straight into the output.</strong> <code>decode_all_to_vec</code>
         decodes into the Vec's spare capacity instead of a ring buffer. Sequences are executed
@@ -90,6 +90,16 @@
 
     <h3>What is left</h3>
     <ul>
+      <li><strong>x86-64 is further behind.</strong> Added 2026-11-28 from the first results of other
+        machines (at <code>58fb03e</code>, same decoder). On the Apple M5 Max, decoding the Silesia files runs at
+        0.96–0.99× libzstd's speed (geometric mean by frame kind, best run), about what the M5 shows. On the Intel Xeon 6736P under Linux it is
+        0.69–0.72×, and 0.45–0.63× on dickens, whose frames are mostly Huffman coded literals.
+        On x86-64 libzstd decodes Huffman literals with hand-written assembly
+        (<code>huf_decompress_amd64.S</code>, which the <code>zstd</code> crate builds), and picks code
+        compiled for BMI2 at run time. ruzstd is compiled for baseline x86-64, without BMI2's
+        cheaper variable shifts, which a bit reader does all the time. That would explain the gap, but it hasn't been measured yet.
+        Next: a run with <code>RUSTFLAGS="-C target-cpu=native"</code> on the Xeon, and
+        instruction and cycle counts on Linux.</li>
       <li><strong>The sequence loop runs out of registers.</strong> Per sequence it is about as
         long as libzstd's, but we run about 25% more instructions overall. Part of the excess is
         values written to memory and read back. Closing that means restructuring the loop so
@@ -153,7 +163,7 @@
     <ol class="steps">
       <li><strong>What you need:</strong> Rust 1.87 or newer, a C compiler (the <code>zstd</code>
         crate builds libzstd), git, and for the corpus bash, curl and unzip. Linux, macOS and
-        Windows should all work, but so far only macOS has been tried. On Windows, run the
+        Windows should all work. macOS and Linux have been tried so far. On Windows, run the
         scripts in Git Bash or WSL, or download the corpus yourself (see step 3).</li>
       <li><strong>Get the code:</strong>
         <pre><code>git clone <span data-fill="repo">https://github.com/starpit/zstd-rs</span>

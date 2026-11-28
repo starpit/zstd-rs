@@ -17,7 +17,7 @@ from pathlib import Path
 REPO = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
 PLAN = REPO / "pr-plan.json"
 # Commits that only touch these are part of the fork's own pull request entry, without being listed
-FORK_PATHS = ("site/", "bench-data/macos-", "scripts/build-site.py", "scripts/publish-site.sh", "pr-plan.json")
+FORK_PATHS = ("site/", "scripts/build-site.py", "scripts/publish-site.sh", "pr-plan.json")
 BENCH = REPO / "bench-data"
 SITE = REPO / "site"
 EMAIL = re.compile(r"\s*<[^<>@\s]+@[^<>\s]+>")
@@ -101,6 +101,25 @@ def add_corpus_total(run, prefix, name):
                           "source": f"all {len(parts)} files of {prefix.rstrip('/')} together"})
 
 
+def is_fork_path(path):
+    """The site, its scripts and the results of the machines (bench-data/<machine>/...) stay on the fork"""
+    return path.startswith(FORK_PATHS) or (path.startswith("bench-data/") and path.count("/") >= 2)
+
+
+def steadiness(run):
+    """How far the median run is from the best one, over all cases (0 for a perfectly quiet machine)"""
+    gaps = sorted(r["mb_per_s_best"] / r["mb_per_s_median"] - 1 for r in run["results"]
+                  if r.get("status") == "ok" and r.get("mb_per_s_median"))
+    return gaps[len(gaps) // 2] if gaps else float("inf")
+
+
+def default_machine(machines):
+    """The machine whose chosen full run was the steadiest, the one the site starts with"""
+    full = {name: m["runs"][m["default_run"]] for name, m in machines.items()
+            if m["default_run"] is not None and m["runs"][m["default_run"]]["profile"] == "full"}
+    return min(full, key=lambda name: steadiness(full[name]), default=next(iter(machines), None))
+
+
 def plan_for(stack):
     """The proposed pull requests (pr-plan.json), with the indices of their commits in the stack"""
     if not PLAN.exists():
@@ -123,7 +142,7 @@ def plan_for(stack):
     for i, c in enumerate(stack[1:], start=1):
         if c["commit"] in assigned:
             continue
-        if fork is not None and all(f.startswith(FORK_PATHS) for f in c["files"]):
+        if fork is not None and all(is_fork_path(f) for f in c["files"]):
             fork["commit_indices"].append(i)
         else:
             unassigned.append(i)
@@ -185,6 +204,7 @@ def main():
         "measured_until": measured[-1] if measured else len(stack) - 1,
         "plan": plan_for(stack),
         "machines": machines,
+        "default_machine": default_machine(machines),
     }
     (SITE / "data.json").write_text(json.dumps(data, separators=(",", ":")))
     print(f"site/data.json: {len(stack)} commits, machines: {', '.join(machines) or 'none'}")
