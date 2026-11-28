@@ -59,6 +59,10 @@
         <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
         <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
       </cds-select>
+      <cds-select id="scale" size="sm" label-text="Compare as">
+        <cds-select-item value="values" selected>Measured values</cds-select-item>
+        <cds-select-item value="relative">× libzstd</cds-select-item>
+      </cds-select>
     </div>
   </div>
 
@@ -75,6 +79,7 @@
       <cds-select id="frame" size="sm" hide-label label-text="Frame"></cds-select>
     </div>
     <cds-tile class="chart-tile"><figure class="chart" id="chart-decode-inputs"></figure></cds-tile>
+    <cds-tile class="chart-tile"><figure class="chart" id="chart-decode-history"></figure></cds-tile>
 
     <section class="notes" id="decode-status" aria-labelledby="decode-status-title">
       <h2 id="decode-status-title">Decoding: where it stands</h2>
@@ -176,6 +181,7 @@
       <cds-tile class="chart-tile"><figure class="chart" id="chart-speed"></figure></cds-tile>
       <cds-tile class="chart-tile"><figure class="chart" id="chart-speed-mt"></figure></cds-tile>
     </div>
+    <cds-tile class="chart-tile"><figure class="chart" id="chart-compress-history"></figure></cds-tile>
   </section>
 
   <section class="panel" id="panel-prs" role="tabpanel" aria-label="Proposed pull requests" hidden>
@@ -186,6 +192,10 @@
           <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
           <cds-select-item value="mb_per_s_median">Speed (MB/s, median)</cds-select-item>
           <cds-select-item value="ratio">Compressed size (% of input)</cds-select-item>
+        </cds-select>
+        <cds-select id="stack-scale" size="sm" label-text="Compare as">
+          <cds-select-item value="values" selected>Measured values</cds-select-item>
+          <cds-select-item value="relative">× the base commit</cds-select-item>
         </cds-select>
       </div>
     </div>
