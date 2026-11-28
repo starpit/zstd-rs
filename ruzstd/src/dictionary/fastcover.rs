@@ -193,10 +193,11 @@ impl<'s> Context<'s> {
         let train_samples = &self.samples[..self.offsets[self.train]];
         let dictionary = finalize(&content, max_size, train_samples, &self.sizes[..self.train]);
         // COVER_checkTotalCompressedSize: the dictionary's size plus the test samples compressed
+        // against it, so a dictionary is only as large as it pays
         let mut compressor = FrameCompressor::new(LEVEL);
         compressor
             .set_dictionary(EncoderDictionary::new(&dictionary).expect("a dictionary we made"));
-        let mut total = max_size;
+        let mut total = dictionary.len();
         let mut output = Vec::new();
         for i in self.train..self.sizes.len() {
             output.clear();
