@@ -102,6 +102,9 @@ pub struct FSEScratch {
     /// Which of the sequence tables (literal lengths, match lengths, offsets) need to be built
     /// anew from their FSE table
     pub seq_tables_stale: [bool; 3],
+    /// Few of the offsets of the offset table are repeat offsets, so the sequences are
+    /// decoded with a branch for new offsets. Set with the offset sequence table.
+    pub new_offsets: bool,
 }
 
 impl FSEScratch {
@@ -117,6 +120,7 @@ impl FSEScratch {
             ml_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
             of_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
             seq_tables_stale: [true; 3],
+            new_offsets: false,
         }
     }
 

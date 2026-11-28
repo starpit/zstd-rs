@@ -17,12 +17,14 @@ use alloc::vec::Vec;
 /// A trait instead of a closure, so implementations can make sure the execution is inlined
 /// into the decoding loop.
 pub trait ExecuteSequence<E> {
-    fn execute(&mut self, seq: Sequence) -> Result<(), E>;
+    /// With `NEW_OFFSETS`, most sequences of the block have a new offset rather than a repeat
+    /// offset (see [`FSEScratch::new_offsets`]).
+    fn execute<const NEW_OFFSETS: bool>(&mut self, seq: Sequence) -> Result<(), E>;
 }
 
 impl<E, F: FnMut(Sequence) -> Result<(), E>> ExecuteSequence<E> for F {
     #[inline(always)]
-    fn execute(&mut self, seq: Sequence) -> Result<(), E> {
+    fn execute<const NEW_OFFSETS: bool>(&mut self, seq: Sequence) -> Result<(), E> {
         self(seq)
     }
 }
@@ -86,7 +88,11 @@ fn decode_sequences_inlined<E: From<DecodeSequenceError>>(
         decode_sequences_with_rle(section, &mut br, scratch, execute)
     } else {
         update_seq_tables(scratch);
-        decode_sequences_without_rle(section, br, scratch, execute)
+        if scratch.new_offsets {
+            decode_sequences_without_rle::<E, true>(section, br, scratch, execute)
+        } else {
+            decode_sequences_without_rle::<E, false>(section, br, scratch, execute)
+        }
     }
 }
 
@@ -184,7 +190,7 @@ fn decode_sequences_with_rle<E: From<DecodeSequenceError>>(
             return Err(DecodeSequenceError::NotEnoughBytesForNumSequences.into());
         }
 
-        execute.execute(seq)?;
+        execute.execute::<false>(seq)?;
     }
 
     if br.bits_remaining() > 0 {
@@ -230,6 +236,12 @@ fn build_seq_table(fse: &FSETable, table: &mut SeqTable, value: impl Fn(u8) -> (
     }
 }
 
+/// Up to which share of repeat offsets (numerator, denominator) a block is decoded with a branch
+/// for new offsets, see [`crate::decoding::sequence_execution::offset_history`]. On a Xeon the
+/// branch was 10-27% faster on text (0.3% repeat offsets) and 5-15% slower on Silesia's xml
+/// (12%) and mozilla (29%).
+const MAX_REPEAT_SHARE_FOR_BRANCH: (usize, usize) = (1, 16);
+
 /// Brings the sequence tables up to date with the FSE tables they are built from
 fn update_seq_tables(scratch: &mut FSEScratch) {
     let [ll, ml, of] = scratch.seq_tables_stale;
@@ -248,6 +260,12 @@ fn update_seq_tables(scratch: &mut FSEScratch) {
         build_seq_table(&scratch.offsets, &mut scratch.of_seq, |code| {
             (1u32 << code, code)
         });
+        // The table has as many cells for a code as it is likely, codes 0 and 1 are the repeat
+        // offsets
+        let decode = &scratch.offsets.decode;
+        let repeats = decode.iter().filter(|state| state.symbol <= 1).count();
+        scratch.new_offsets =
+            repeats * MAX_REPEAT_SHARE_FOR_BRANCH.1 <= decode.len() * MAX_REPEAT_SHARE_FOR_BRANCH.0;
     }
     scratch.seq_tables_stale = [false; 3];
 }
@@ -320,7 +338,7 @@ unsafe fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
 }
 
 #[inline(always)]
-fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
+fn decode_sequences_without_rle<E: From<DecodeSequenceError>, const NEW_OFFSETS: bool>(
     section: &SequencesHeader,
     // By value: a reader of its own, which nothing else borrows, can stay in registers
     mut br: BitReaderReversed<'_>,
@@ -354,7 +372,7 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
             for _ in 0..UNROLL {
                 // SAFETY: more than the bytes UNROLL sequences read are left
                 let sequence = unsafe { next_sequence::<true, true>(br, tables, &mut states) };
-                execute.execute(sequence)?;
+                execute.execute::<NEW_OFFSETS>(sequence)?;
             }
             seq_idx += UNROLL;
         }
@@ -368,7 +386,7 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>>(
             unsafe { next_sequence::<false, false>(br, tables, &mut states) }
         };
 
-        execute.execute(sequence)?;
+        execute.execute::<NEW_OFFSETS>(sequence)?;
 
         if br.bits_remaining() < 0 {
             return Err(DecodeSequenceError::NotEnoughBytesForNumSequences.into());
