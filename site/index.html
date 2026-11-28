@@ -244,7 +244,8 @@ RUZSTD_BENCH_MACHINE=linux-ryzen-7950x cargo bench --bench suite</cds-code-snipp
         A full run took about 20 minutes on a 10-core Apple M5 and writes
         <code>bench-data/&lt;name&gt;/runs/&lt;commit&gt;-full.json</code>. For a quick try first, add
         <code>RUZSTD_BENCH_INPUTS=decodecorpus</code>. Instruction and cycle counts are
-        only recorded on macOS; elsewhere the charts show MB/s.</li>
+        recorded on macOS and on Linux (where <code>kernel.perf_event_paranoid</code> must be 2 or
+        lower); elsewhere the charts show MB/s.</li>
       <li><strong>Optionally, the commit by commit charts:</strong>
         <code>RUZSTD_BENCH_MACHINE=&lt;name&gt; scripts/bench-stack.sh master HEAD</code> measures every
         commit with the quick profile. It builds each commit, so it takes an hour or more, and can
