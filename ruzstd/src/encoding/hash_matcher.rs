@@ -122,6 +122,7 @@ fn buffer_size(window_size: usize) -> usize {
     usize::max(COMPACTION_FACTOR * window_size, 2 << 20)
 }
 
+#[derive(Clone)]
 pub(crate) struct HashMatcher {
     strategy: Strategy,
     /// The data in the window, followed by the block that is currently compressed and input that

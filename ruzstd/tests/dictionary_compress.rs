@@ -99,3 +99,43 @@ fn raw_content_and_empty_dictionaries() {
         assert_eq!(&zstd::decode_all(frame.as_slice()).unwrap(), sample);
     }
 }
+
+#[cfg(feature = "dict_builder")]
+#[test]
+fn trained_dictionaries_work_with_both_implementations() {
+    let samples = samples();
+    // Trained on the even samples, measured on the odd ones
+    let (train, test): (Vec<_>, Vec<_>) = samples.iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    let train: Vec<&Vec<u8>> = train.into_iter().map(|(_, s)| s).collect();
+    let test: Vec<&Vec<u8>> = test.into_iter().map(|(_, s)| s).collect();
+    for max_size in [16 * 1024, 64 * 1024] {
+        let ours = ruzstd::dictionary::train(&train, max_size).unwrap();
+        let theirs = zstd::dict::from_samples(&train, max_size).unwrap();
+        assert!(ours.len() <= max_size);
+        let mut sizes = Vec::new();
+        for (name, dictionary) in [("ruzstd", &ours), ("libzstd", &theirs)] {
+            let mut zstd_compressor =
+                zstd::bulk::Compressor::with_dictionary(3, dictionary).unwrap();
+            let mut zstd_decoder = zstd::bulk::Decompressor::with_dictionary(dictionary).unwrap();
+            let (mut by_ruzstd, mut by_zstd) = (0, 0);
+            for sample in &test {
+                let frame = compress(Some(dictionary), sample, CompressionLevel::Default);
+                assert_eq!(
+                    &zstd_decoder.decompress(&frame, sample.len()).unwrap(),
+                    *sample
+                );
+                by_ruzstd += frame.len();
+                let frame = zstd_compressor.compress(sample).unwrap();
+                assert_eq!(&decode_ruzstd(dictionary, &frame, sample.len()), *sample);
+                by_zstd += frame.len();
+            }
+            eprintln!(
+                "{max_size} byte dictionary by {name} ({} bytes): ruzstd Default {by_ruzstd}, libzstd 3 {by_zstd}",
+                dictionary.len()
+            );
+            sizes.push(by_zstd);
+        }
+        // Our dictionary is at most a little worse than the reference's, with the same compressor
+        assert!(sizes[0] as f64 <= sizes[1] as f64 * 1.05, "{:?}", sizes);
+    }
+}

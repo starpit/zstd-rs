@@ -5,4 +5,5 @@
 //! in this module.
 mod compressed;
 
+pub(crate) use compressed::for_each_code;
 pub(super) use compressed::*;

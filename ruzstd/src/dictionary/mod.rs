@@ -23,6 +23,7 @@
 //    the frequency of w in the reservoir using a rolling karp-rabin hash
 //  - The score of a segment is the sum of `f(w)` called on every kmer within the segment
 mod cover;
+mod fastcover;
 mod frequency;
 mod reservoir;
 
@@ -30,6 +31,7 @@ use crate::dictionary::reservoir::create_sample;
 use alloc::vec;
 use core::cmp::Reverse;
 use cover::*;
+pub use fastcover::{train, train_from_continuous, TrainError};
 use std::{
     boxed::Box,
     collections::{BinaryHeap, HashMap},

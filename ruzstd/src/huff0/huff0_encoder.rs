@@ -5,6 +5,13 @@ use crate::{
     fse::fse_encoder::{self, FSEEncoder},
 };
 
+/// Writes only the description of `table`, as a dictionary holds it
+pub(crate) fn write_table_description(table: &HuffmanTable, output: &mut Vec<u8>) {
+    let mut writer = BitWriter::from(output);
+    HuffmanEncoder::new(table, &mut writer).write_table();
+    writer.flush();
+}
+
 pub(crate) struct HuffmanEncoder<'output, 'table, V: AsMut<Vec<u8>>> {
     table: &'table HuffmanTable,
     writer: &'output mut BitWriter<V>,
@@ -239,6 +246,15 @@ impl HuffmanTable {
         }
 
         table
+    }
+
+    /// The length of the longest code
+    pub(crate) fn max_num_bits(&self) -> u8 {
+        self.codes[..self.num_symbols]
+            .iter()
+            .map(|&(_, bits)| bits)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn can_encode(&self, other: &Self) -> Option<usize> {

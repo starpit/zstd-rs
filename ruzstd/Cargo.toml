@@ -32,7 +32,7 @@ ruzstd_release = { package = "ruzstd", version = "=0.9.1" }
 
 [features]
 default = ["hash", "std"]
-dict_builder = ["std", "dep:fastrand"]
+dict_builder = ["std", "hash", "dep:fastrand"]
 hash = ["dep:twox-hash"]
 fuzz_exports = []
 std = []

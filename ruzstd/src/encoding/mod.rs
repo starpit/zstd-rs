@@ -5,7 +5,7 @@ mod block_splitter;
 pub(crate) mod blocks;
 mod dictionary;
 pub(crate) mod frame_header;
-mod hash_matcher;
+pub(crate) mod hash_matcher;
 pub(crate) mod match_generator;
 pub(crate) mod util;
 

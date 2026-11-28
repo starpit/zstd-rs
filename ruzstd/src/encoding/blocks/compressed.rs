@@ -140,6 +140,25 @@ pub fn compress_block<M: Matcher>(
     update
 }
 
+/// Calls `code` with the codes of the literal length, the match length and the offset of each
+/// sequence, as a block starting with `offset_hist` encodes them (for statistics like those of
+/// the dictionary trainer)
+pub(crate) fn for_each_code(
+    sequences: &BlockSequences,
+    mut offset_hist: [u32; 3],
+    mut code: impl FnMut(u8, u8, u8),
+) {
+    for sequence in sequences.sequences() {
+        let ll = sequence.literal_len;
+        let codes = SequenceCodes::new(&crate::blocks::sequence_section::Sequence {
+            ll,
+            ml: sequence.match_len,
+            of: encode_offset_value(sequence.offset, ll, &mut offset_hist),
+        });
+        code(codes.ll.code, codes.ml.code, codes.of.code);
+    }
+}
+
 /// Max accuracy logs the format allows for the FSE tables of the sequence section
 const LL_MAX_LOG: u8 = 9;
 const ML_MAX_LOG: u8 = 9;
