@@ -193,6 +193,7 @@ impl<'a> InPlaceSequenceExecutor<'a> {
         // written within the room for the block and WILDCOPY_OVERLENGTH more bytes (new checked
         // there is room for that and the block doesn't grow past the limit, checked above).
         unsafe {
+            #[cfg(not(ruzstd_experiment_skip_literal_copy))]
             wildcopy(self.op, self.literals_ptr, ll);
             self.op = self.op.add(ll);
             self.literals_ptr = self.literals_ptr.add(ll);
@@ -207,6 +208,7 @@ impl<'a> InPlaceSequenceExecutor<'a> {
             // written. The bytes written are within the room for the block and
             // WILDCOPY_OVERLENGTH more bytes (as for the literals).
             unsafe {
+                #[cfg(not(ruzstd_experiment_skip_match_copy))]
                 copy_match_to(self.op, offset, ml);
                 self.op = self.op.add(ml);
             }

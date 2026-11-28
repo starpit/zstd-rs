@@ -55,4 +55,4 @@ harness = false
 
 [lints.rust]
 # Set by scripts/bench-stack.sh for commits without compress_to_vec_parallel
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ruzstd_no_parallel)', 'cfg(ruzstd_no_release)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ruzstd_no_parallel)', 'cfg(ruzstd_no_release)', 'cfg(ruzstd_experiment_skip_literal_copy)', 'cfg(ruzstd_experiment_skip_match_copy)'] }
