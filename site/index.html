@@ -91,14 +91,25 @@
     <h3>What is left</h3>
     <ul>
       <li><strong>x86-64 is further behind.</strong> Added 2026-11-28 from the first results of other
-        machines (at <code>58fb03e</code>, same decoder). On the Apple M5 Max, decoding the Silesia files runs at
-        0.96–0.99× libzstd's speed (geometric mean by frame kind, best run), about what the M5 shows. On the Intel Xeon 6736P under Linux it is
-        0.69–0.72×, and 0.45–0.63× on dickens, whose frames are mostly Huffman coded literals.
-        On x86-64 libzstd decodes Huffman literals with hand-written assembly
-        (<code>huf_decompress_amd64.S</code>, which the <code>zstd</code> crate builds), and picks code
-        compiled for BMI2 at run time. ruzstd is compiled for baseline x86-64, without BMI2's
-        cheaper variable shifts, which a bit reader does all the time. That would explain the gap, but it hasn't been measured yet.
-        Next: a run with <code>RUSTFLAGS="-C target-cpu=native"</code> on the Xeon, and
+        machines. On the Apple M5 Max, decoding the Silesia files runs at 0.96–0.99× libzstd's speed
+        (geometric mean by frame kind, best run), about what the M5 shows. On the Intel Xeon 6736P under
+        Linux it was 0.69–0.74× (at <code>58fb03e</code>). Three things favor libzstd there:
+        <ul>
+          <li><em>BMI2.</em> libzstd picks code compiled for BMI2 at run time; ruzstd was compiled for
+            plain x86-64, where every variable shift of the bit readers is a shift by <code>cl</code>.
+            Since <code>2890402</code> ruzstd does the same as libzstd. On the Xeon that made decoding
+            10–14% faster on zstd <code>-1</code> and <code>-3</code> frames and brought it to
+            0.74–0.84× libzstd. (Between the two runs libzstd itself got 3–13% slower on some inputs,
+            mostly <code>-19</code> frames; its code didn't change, so that is the machine. Compared
+            within each run, ruzstd gained on every kind of frame.)</li>
+          <li><em>Registers.</em> x86-64 has 16 general purpose registers, aarch64 31. The share of
+            instructions that read or write the stack is 30% in the x86-64 sequence loop (20% on
+            aarch64) and 28–31% in the Huffman loop (14% on aarch64).</li>
+          <li><em>Assembly.</em> On x86-64 libzstd decodes Huffman literals with hand-written
+            assembly (<code>huf_decompress_amd64.S</code>, which the <code>zstd</code> crate builds),
+            laid out for those 16 registers.</li>
+        </ul>
+        Next: a Huffman loop that fits in 16 registers, like libzstd's C fallback for that loop, and
         instruction and cycle counts on Linux.</li>
       <li><strong>The sequence loop runs out of registers.</strong> Per sequence it is about as
         long as libzstd's, but we run about 25% more instructions overall. Part of the excess is
