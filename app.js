@@ -717,10 +717,11 @@ function renderMethod() {
     for (const input of run.inputs) inputs.append(el("li", { text: `${input.name}: ${fmt(input.bytes / 1e6, 1)} MB, ${input.source}` }));
     box.append(el("p", { text: "Inputs:" }), inputs);
   }
-  box.append(el("p", {
-    text: "To reproduce: RUZSTD_BENCH_MACHINE=<name> cargo bench --bench suite for a full run (scripts/fetch-corpus.sh adds the " +
-      "Silesia corpus), and scripts/bench-stack.sh master HEAD for the commit stack. scripts/build-site.py turns bench-data/ into this page.",
-  }));
+  box.append(el("p", {}, [
+    document.createTextNode("To reproduce the numbers on another machine and add them to this page, see "),
+    el("a", { href: "#contribute", text: "Run it on your machine" }),
+    document.createTextNode(" below."),
+  ]));
   if (m) {
     const links = el("ul");
     const files = [...m.runs, ...m.stack].filter(Boolean).map((r) => r.file);
@@ -780,9 +781,23 @@ function setupTheme() {
   });
 }
 
+/** The repository and branch in the instructions to run the suite, from the data of the site */
+function fillRepo() {
+  for (const node of document.querySelectorAll("[data-fill]")) {
+    const kind = node.dataset.fill;
+    if (kind === "repo" && data.repo_url) node.textContent = data.repo_url;
+    if (kind === "branch" && data.tip && data.tip !== "HEAD") node.textContent = data.tip;
+    if (kind === "repo-link" && data.repo_url) {
+      node.href = data.repo_url;
+      node.textContent = data.repo_url.replace(/^https:\/\/github\.com\//, "");
+    }
+  }
+}
+
 async function main() {
   setupTheme();
   data = await (await fetch("data.json")).json();
+  fillRepo();
   const machines = Object.keys(data.machines);
   if (machines.length === 0) {
     document.getElementById("subtitle").textContent = "No benchmark results yet.";
