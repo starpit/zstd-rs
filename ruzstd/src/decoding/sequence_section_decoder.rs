@@ -274,7 +274,7 @@ fn update_seq_tables(scratch: &mut FSEScratch) {
 /// # Safety
 ///
 /// With `UNCHECKED`, more bytes than the sequence reads must be left before the window of `br`
-/// ([`BitReaderReversed::byte_idx`]): the refills are unchecked.
+/// ([`BitReaderReversed::window`]): the refills are unchecked.
 #[inline(always)]
 unsafe fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
     br: &mut BitReaderReversed<'_>,
