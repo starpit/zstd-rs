@@ -39,6 +39,23 @@ pub struct Dictionary {
 /// This 4 byte (little endian) magic number refers to the start of a dictionary
 pub const MAGIC_NUM: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 
+/// A copy, for decoders on several threads to share a dictionary parsed once
+impl Clone for Dictionary {
+    fn clone(&self) -> Self {
+        let mut fse = FSEScratch::new();
+        fse.reinit_from(&self.fse);
+        let mut huf = HuffmanScratch::new();
+        huf.table.reinit_from(&self.huf.table);
+        Dictionary {
+            id: self.id,
+            fse,
+            huf,
+            dict_content: self.dict_content.clone(),
+            offset_hist: self.offset_hist,
+        }
+    }
+}
+
 impl Dictionary {
     /// Parses the dictionary from `raw` and set the tables
     /// it returns the dict_id for checking with the frame's `dict_id``

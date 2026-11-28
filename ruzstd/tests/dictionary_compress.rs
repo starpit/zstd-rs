@@ -41,9 +41,9 @@ fn compress(dictionary: Option<&[u8]>, data: &[u8], level: CompressionLevel) -> 
 
 fn decode_ruzstd(dictionary: &[u8], frame: &[u8], len: usize) -> Vec<u8> {
     let mut decoder = FrameDecoder::new();
-    decoder
-        .add_dict(Dictionary::decode_dict(dictionary).unwrap())
-        .unwrap();
+    // A copy decodes like the original (decoders on several threads share one this way)
+    let parsed = Dictionary::decode_dict(dictionary).unwrap();
+    decoder.add_dict(parsed.clone()).unwrap();
     // decode_all_to_vec decodes into the spare capacity
     let mut output = Vec::with_capacity(len);
     decoder.decode_all_to_vec(frame, &mut output).unwrap();
