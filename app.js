@@ -579,14 +579,28 @@ function renderDecodeHeadline() {
   }));
 }
 
+/** The machine the commit charts show: the chosen one if it measured the commit stack, else the one
+ * that measured most of it */
+function stackMachineName() {
+  const count = (name) => data.machines[name].stack.filter(Boolean).length;
+  if (state.machine && count(state.machine) > 0) return state.machine;
+  const names = Object.keys(data.machines).filter((n) => count(n) > 0);
+  return names.sort((a, b) => count(b) - count(a))[0] ?? state.machine;
+}
+
+function stackOf() {
+  const name = stackMachineName();
+  return name ? data.machines[name].stack : [];
+}
+
 function stackSeries(pick) {
-  const stack = machine() ? machine().stack : [];
+  const stack = stackOf();
   return stack.map((run) => (run ? pick(run) : null));
 }
 
 /** The chosen input if the commit stack was measured on it, else the first one it was measured on */
 function stackInput() {
-  const runs = (machine() ? machine().stack : []).filter(Boolean);
+  const runs = stackOf().filter(Boolean);
   const has = (name) => runs.some((r) => r.inputs.some((i) => i.name === name));
   if (has(state.input) || runs.length === 0) return state.input;
   return ["decodecorpus", ...runs[0].inputs.map((i) => i.name)].find(has);
@@ -597,8 +611,10 @@ function renderStack() {
   const note = input === state.input ? "" : ` (the commit stack was not measured on ${state.input})`;
   const metric = state.metric;
   const info = METRICS[metric];
-  const anyCounters = (machine() ? machine().stack : []).some((r) => r && r.counters);
+  const anyCounters = stackOf().some((r) => r && r.counters);
+  const other = stackMachineName() !== state.machine;
   document.getElementById("stack-lede").textContent =
+    (other ? `This machine didn't measure the commits one by one; these are the results of ${machineLabel(stackMachineName())}. ` : ``) +
     `The quick profile of the suite at the base and at every commit, measured with the same harness. ` +
     `Hover a commit for its numbers. Speed is wall clock time and suffers from other load on the machine` +
     (anyCounters ? `; cycles per byte come from the CPU's counters and suffer less, and instructions per byte don't depend on ` +
@@ -642,7 +658,7 @@ const DELTA_CASES = [
 /** How each case changed at commit `i` against the last measured commit before it:
  * {label, isNew} or {label, speed, size} as ratios after / before (null where not measured) */
 function commitChanges(i, input) {
-  const stack = machine() ? machine().stack : [];
+  const stack = stackOf();
   const run = stack[i];
   let previous = null;
   for (let j = i - 1; j >= 0 && !previous; j--) previous = stack[j];
@@ -716,7 +732,7 @@ function commitItem(i, input) {
   if (changes) {
     const deltas = deltaLabels(changes);
     if (deltas.childElementCount) item.append(deltas);
-  } else if (!(machine() && machine().stack[i])) {
+  } else if (!stackOf()[i]) {
     item.append(el("div", { class: "commit-meta", text: "not measured on this machine" }));
   }
   if (commit.body) {
@@ -806,7 +822,7 @@ function renderPlan() {
   const metric = state.metric === "ratio" ? null : METRICS[state.metric];
   lede.replaceChildren(
     document.createTextNode(`${plan.about} `),
-    document.createTextNode(`The changes listed are measured on ${input}` +
+    document.createTextNode(`The changes listed are measured on ${input}, on ${machineLabel(stackMachineName())},` +
       (metric ? ` in ${metric.label} (the commit chart metric) and compressed size, leaving out changes below 3%. ` : " in compressed size. ") +
       "A pull request's change multiplies the changes of its commits, each measured against the commit before it on this branch."),
   );
@@ -963,7 +979,7 @@ async function main() {
   };
   const refreshMachines = () => {
     const names = machines.filter((n) => state.os === "all" || data.machines[n].machine.os === state.os);
-    state.machine = fillSelect(machineSelect, names.map((n) => [n, machineLabel(n)]), state.machine ?? names[0]);
+    state.machine = fillSelect(machineSelect, names.map((n) => [n, machineLabel(n)]), state.machine ?? data.default_machine ?? names[0]);
     refreshRuns();
   };
   // The best run is the least affected by other load on the machine (the median and even the
@@ -978,7 +994,7 @@ async function main() {
   metricSelect.addEventListener("change", () => { state.metric = metricSelect.value; renderStack(); });
   frameSelect.addEventListener("change", () => { state.frame = frameSelect.value; renderDecodeInputs(); });
   // Instruction counts don't depend on other load on the machine, so they make the steadiest default
-  if (machine().stack.some((r) => r && r.counters)) {
+  if (stackOf().some((r) => r && r.counters)) {
     state.metric = "instructions_per_byte";
     metricSelect.value = state.metric;
   }
