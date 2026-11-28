@@ -300,10 +300,22 @@ impl
 /// before you get a functional number.
 #[inline(always)]
 pub(crate) fn do_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
-    // Without branches (on data that is hard to predict, like how often repeat offsets are
-    // used), only selects. A repeat offset is an index into the history, shifted by one
-    // without literals: 1 means the second most recent offset, 2 the third and 3 the most
-    // recent minus one.
+    // New offsets are the common case. Like libzstd, a branch for them: it is mostly taken and
+    // saves the selects of the repeat offsets, which on x86-64 cost about 20 instructions.
+    if offset_value > 3 {
+        let offset = offset_value - 3;
+        *scratch = [offset, scratch[0], scratch[1]];
+        return offset;
+    }
+    repeat_offset_history(offset_value, lit_len, scratch)
+}
+
+/// [`do_offset_history`] for the repeat offsets (and new ones, too)
+#[inline(always)]
+fn repeat_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
+    // Without branches (which repeat offset is used is hard to predict), only selects. A repeat
+    // offset is an index into the history, shifted by one without literals: 1 means the second
+    // most recent offset, 2 the third and 3 the most recent minus one.
     let [r0, r1, r2] = *scratch;
     let is_new = offset_value > 3;
     let idx = offset_value.wrapping_sub(1) + u32::from(lit_len == 0);
