@@ -23,6 +23,11 @@ RUZSTD_BENCH_MACHINE=my-laptop cargo bench --bench suite
 # Only some inputs, for example the Silesia files
 RUZSTD_BENCH_INPUTS=silesia cargo bench --bench suite
 
+# Profile decoding alone (Linux), ruzstd next to libzstd
+RUZSTD_BENCH_INPUTS=dickens RUZSTD_BENCH_OPERATIONS=decompress RUZSTD_BENCH_IMPLEMENTATIONS=ruzstd,zstd \
+  perf record -F 10000 -g -o /tmp/perf.data cargo bench --bench suite
+perf report -i /tmp/perf.data --no-children --sort dso,symbol
+
 # Every commit of a branch, with the harness of the current checkout
 RUZSTD_BENCH_MACHINE=my-laptop scripts/bench-stack.sh master HEAD
 ```
@@ -66,9 +71,12 @@ the results record which version was measured.
 
 Every case runs once to warm up and then until it ran for a minimum time and a minimum number of
 times (full profile: 1 s and 5 runs, quick profile: 0.2 s and 3 runs). The results contain all
-run times, the median and best throughput (uncompressed bytes per second) and, on macOS, the
-median instructions and cycles per uncompressed byte from the kernel's per process counters.
-The counters are much less affected by other load on the machine than the times are.
+run times, the median and best throughput (uncompressed bytes per second) and, on macOS and
+Linux, the median instructions and cycles per uncompressed byte from the kernel's counters (per
+process on macOS, of the measuring thread on Linux through `perf_event_open`, so multithreaded
+cases get none there). The counters are much less affected by other load on the machine than
+the times are. On Linux they need `kernel.perf_event_paranoid` at 2 or lower (the default on most
+distributions), and some containers block them; the run then records none.
 
 The quick profile, which `scripts/bench-stack.sh` uses, only measures the `decodecorpus` and
 `synthetic-mixed` inputs and skips libzstd and the release.

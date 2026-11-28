@@ -17,6 +17,10 @@
 //! * `RUZSTD_BENCH_COMMIT`: the commit being measured (default: `HEAD` of the checkout)
 //! * `RUZSTD_BENCH_INPUTS`: only measure the inputs whose names contain one of these
 //!   comma separated words (default: all of the profile)
+//! * `RUZSTD_BENCH_OPERATIONS`: only measure these comma separated operations, `compress` and
+//!   `decompress` (default: both), e.g. to profile decoding alone
+//! * `RUZSTD_BENCH_IMPLEMENTATIONS`: only measure these comma separated implementations,
+//!   `ruzstd`, `ruzstd-release` and `zstd` (default: all)
 //!
 //! The harness only uses API that exists on every commit it is meant to measure, so the same file
 //! can be copied into older checkouts (see `scripts/bench-stack.sh`). Levels that are not
@@ -78,7 +82,8 @@ struct Input {
     data: Vec<u8>,
 }
 
-/// Process wide counters of the instructions and cycles executed (macOS only)
+/// Counters of the instructions and cycles executed in user space: process wide on macOS, of
+/// the measuring thread on Linux (see [`COUNTERS_PER_THREAD`])
 #[derive(Clone, Copy)]
 struct Counters {
     instructions: u64,
@@ -111,7 +116,71 @@ fn counters() -> Option<Counters> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Whether the counters only count the measuring thread, which leaves out the work of other
+/// threads in the multithreaded cases (they get no counts then)
+const COUNTERS_PER_THREAD: bool = cfg!(target_os = "linux");
+
+/// The thread's hardware counters through `perf_event_open`, opened on first use. None where
+/// the kernel doesn't allow it (`kernel.perf_event_paranoid` above 2, or a container that
+/// blocks the system call), or on other architectures.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn counters() -> Option<Counters> {
+    use std::sync::OnceLock;
+    extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+        fn read(fd: i32, buffer: *mut std::ffi::c_void, count: usize) -> isize;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_PERF_EVENT_OPEN: i64 = 298;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_PERF_EVENT_OPEN: i64 = 241;
+    const PERF_TYPE_HARDWARE: u64 = 0;
+    const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
+    const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+
+    fn open(config: u64) -> Option<i32> {
+        // `struct perf_event_attr` in its first version (PERF_ATTR_SIZE_VER0, 64 bytes): type
+        // and size, config, sample period, sample type, read format, then the flags, of which
+        // bit 5 is exclude_kernel and bit 6 exclude_hv. Counting starts when it is opened.
+        let mut attr = [0u64; 8];
+        attr[0] = PERF_TYPE_HARDWARE | (64 << 32);
+        attr[1] = config;
+        attr[5] = (1 << 5) | (1 << 6);
+        // SAFETY: attr is a valid perf_event_attr of the size it gives; pid 0 and cpu -1 count
+        // the calling thread on any CPU, without a group (-1) and flags
+        let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, attr.as_ptr(), 0i32, -1i32, -1i32, 0u64) };
+        (fd >= 0).then_some(fd as i32)
+    }
+    fn value(fd: i32) -> Option<u64> {
+        let mut value = 0u64;
+        // SAFETY: the buffer is valid for writes of 8 bytes
+        let read = unsafe { read(fd, (&mut value as *mut u64).cast(), 8) };
+        (read == 8).then_some(value)
+    }
+    // Opened by the thread that measures, which is the main thread
+    static FDS: OnceLock<Option<(i32, i32)>> = OnceLock::new();
+    let (instructions, cycles) = (*FDS.get_or_init(|| {
+        Some((
+            open(PERF_COUNT_HW_INSTRUCTIONS)?,
+            open(PERF_COUNT_HW_CPU_CYCLES)?,
+        ))
+    }))?;
+    Some(Counters {
+        instructions: value(instructions)?,
+        cycles: value(cycles)?,
+    })
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
 fn counters() -> Option<Counters> {
     None
 }
@@ -224,7 +293,7 @@ fn record(results: &mut Vec<String>, case: Case<'_>, outcome: Result<Measurement
                 "\"mb_per_s_best\":{:.2}",
                 uncompressed / best / 1e6
             ));
-            if !m.instructions.is_empty() {
+            if !m.instructions.is_empty() && !(COUNTERS_PER_THREAD && case.threads > 1) {
                 let per_byte = |values: &[u64]| {
                     let mut sorted = values.to_vec();
                     sorted.sort_unstable();
@@ -356,6 +425,20 @@ fn ruzstd_parallel(_: &[u8], _: CompressionLevel, _: usize) -> Option<Vec<u8>> {
     None
 }
 
+/// Whether `RUZSTD_BENCH_<variable>` (comma separated) includes `value`, or isn't set
+fn selected(variable: &str, value: &str) -> bool {
+    match std::env::var(format!("RUZSTD_BENCH_{variable}")) {
+        Ok(list) => list.split(',').any(|item| item.trim() == value),
+        Err(_) => true,
+    }
+}
+
+/// Whether the case of `implementation` and `operation` is to be measured (see
+/// `RUZSTD_BENCH_OPERATIONS` and `RUZSTD_BENCH_IMPLEMENTATIONS`)
+fn wanted(implementation: &str, operation: &str) -> bool {
+    selected("OPERATIONS", operation) && selected("IMPLEMENTATIONS", implementation)
+}
+
 fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut Vec<String>) {
     let data = input.data.as_slice();
     let case = |implementation, operation, level: &str, threads, frame: Option<&str>| Case {
@@ -370,20 +453,22 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
     for (level_name, zstd_level) in LEVELS {
         let level = ruzstd_level(level_name);
         // Single threaded
-        let outcome = catch(|| compress_to_vec(data, level)).and_then(|frame| {
-            let roundtrip = catch(|| ruzstd_decompress(&frame, data.len()))?;
-            assert_eq!(roundtrip, data.len());
-            Ok(measure(profile, || compress_to_vec(data, level).len()))
-        });
-        record(
-            results,
-            case("ruzstd", "compress", level_name, 1, None),
-            outcome,
-        );
+        if wanted("ruzstd", "compress") {
+            let outcome = catch(|| compress_to_vec(data, level)).and_then(|frame| {
+                let roundtrip = catch(|| ruzstd_decompress(&frame, data.len()))?;
+                assert_eq!(roundtrip, data.len());
+                Ok(measure(profile, || compress_to_vec(data, level).len()))
+            });
+            record(
+                results,
+                case("ruzstd", "compress", level_name, 1, None),
+                outcome,
+            );
+        }
 
         // The release, single threaded (it has no multithreaded compression). Levels it doesn't
         // implement are recorded as such.
-        if profile.reference && release::AVAILABLE {
+        if profile.reference && release::AVAILABLE && wanted("ruzstd-release", "compress") {
             let outcome = catch(|| release::compress(data, level_name)).and_then(|frame| {
                 let roundtrip = catch(|| ruzstd_decompress(&frame, data.len()))?;
                 assert_eq!(roundtrip, data.len());
@@ -399,7 +484,7 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
         }
 
         // Multithreaded
-        if threads > 1 {
+        if threads > 1 && wanted("ruzstd", "compress") {
             if let Some(frame) = catch(|| ruzstd_parallel(data, level, threads))
                 .ok()
                 .flatten()
@@ -416,7 +501,7 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
             }
         }
 
-        if profile.reference {
+        if profile.reference && wanted("zstd", "compress") {
             let outcome = Ok(measure(profile, || {
                 zstd::bulk::compress(data, zstd_level).unwrap().len()
             }));
@@ -456,14 +541,16 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
         }
     }
     for (frame_name, frame) in &frames {
-        let outcome = catch(|| ruzstd_decompress(frame, data.len()))
-            .map(|_| measure(profile, || ruzstd_decompress(frame, data.len())));
-        record(
-            results,
-            case("ruzstd", "decompress", "", 1, Some(frame_name)),
-            outcome,
-        );
-        if profile.reference && release::AVAILABLE {
+        if wanted("ruzstd", "decompress") {
+            let outcome = catch(|| ruzstd_decompress(frame, data.len()))
+                .map(|_| measure(profile, || ruzstd_decompress(frame, data.len())));
+            record(
+                results,
+                case("ruzstd", "decompress", "", 1, Some(frame_name)),
+                outcome,
+            );
+        }
+        if profile.reference && release::AVAILABLE && wanted("ruzstd-release", "decompress") {
             let outcome = catch(|| release::decompress(frame, data.len()))
                 .map(|_| measure(profile, || release::decompress(frame, data.len())));
             record(
@@ -472,7 +559,7 @@ fn bench_input(input: &Input, profile: &Profile, threads: usize, results: &mut V
                 outcome,
             );
         }
-        if profile.reference {
+        if profile.reference && wanted("zstd", "decompress") {
             let outcome = Ok(measure(profile, || {
                 zstd::bulk::decompress(frame, data.len()).unwrap().len()
             }));
