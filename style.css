@@ -1,12 +1,18 @@
+/* The page is laid out with IBM Carbon's web components and tokens. app.js sets the tokens of
+ * Carbon's g10 theme (light) or g100 theme (dark) on the root element; the fallbacks below are
+ * the same values, for before they are loaded. The colors of the chart series are fixed per entity
+ * (validated for color blindness in light and dark) and don't come from Carbon. */
 .viz-root {
   color-scheme: light;
-  --page: #f9f9f9;
-  --surface-1: #ffffff;
-  --text-primary: #191919;
-  --text-secondary: #666666;
-  --grid: #e7e7e7;
-  --axis: #c2c2c2;
-  --border: rgba(11, 11, 11, 0.10);
+  --page: var(--cds-background, #f4f4f4);
+  --surface-1: var(--cds-layer-01, #ffffff);
+  --surface-2: var(--cds-layer-02, #f4f4f4);
+  --text-primary: var(--cds-text-primary, #161616);
+  --text-secondary: var(--cds-text-secondary, #525252);
+  --grid: var(--cds-border-subtle-00, #e0e0e0);
+  --axis: var(--cds-border-strong-01, #8d8d8d);
+  --border: var(--cds-border-subtle-01, #c6c6c6);
+  --link: var(--cds-link-primary, #0f62fe);
   --good: #006c10;
   --bad: #dc3c3d;
   --series-1: #257de0;
@@ -17,13 +23,15 @@
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) .viz-root {
     color-scheme: dark;
-    --page: #0b0b0b;
-    --surface-1: #191919;
-    --text-primary: #efefef;
-    --text-secondary: #9c9c9c;
-    --grid: #303030;
-    --axis: #474747;
-    --border: rgba(255, 255, 255, 0.10);
+    --page: var(--cds-background, #161616);
+    --surface-1: var(--cds-layer-01, #262626);
+    --surface-2: var(--cds-layer-02, #393939);
+    --text-primary: var(--cds-text-primary, #f4f4f4);
+    --text-secondary: var(--cds-text-secondary, #c6c6c6);
+    --grid: var(--cds-border-subtle-00, #393939);
+    --axis: var(--cds-border-strong-01, #6f6f6f);
+    --border: var(--cds-border-subtle-01, #393939);
+    --link: var(--cds-link-primary, #78a9ff);
     --good: #53c556;
     --bad: #eb6263;
     --series-1: #338ced;
@@ -34,13 +42,15 @@
 }
 :root[data-theme="dark"] .viz-root {
   color-scheme: dark;
-  --page: #0b0b0b;
-  --surface-1: #191919;
-  --text-primary: #efefef;
-  --text-secondary: #9c9c9c;
-  --grid: #303030;
-  --axis: #474747;
-  --border: rgba(255, 255, 255, 0.10);
+  --page: var(--cds-background, #161616);
+  --surface-1: var(--cds-layer-01, #262626);
+  --surface-2: var(--cds-layer-02, #393939);
+  --text-primary: var(--cds-text-primary, #f4f4f4);
+  --text-secondary: var(--cds-text-secondary, #c6c6c6);
+  --grid: var(--cds-border-subtle-00, #393939);
+  --axis: var(--cds-border-strong-01, #6f6f6f);
+  --border: var(--cds-border-subtle-01, #393939);
+  --link: var(--cds-link-primary, #78a9ff);
   --good: #53c556;
   --bad: #eb6263;
   --series-1: #338ced;
@@ -49,116 +59,226 @@
   --series-4: #d28e05;
 }
 
+/* Carbon's contextual tokens (what Carbon's layer classes set): the page is layer 1, what sits in
+ * a tile is layer 2 */
+:root {
+  --cds-layer: var(--cds-layer-01, #ffffff);
+  --cds-layer-hover: var(--cds-layer-hover-01, #e8e8e8);
+  --cds-layer-active: var(--cds-layer-active-01, #c6c6c6);
+  --cds-layer-selected: var(--cds-layer-selected-01, #e0e0e0);
+  --cds-layer-accent: var(--cds-layer-accent-01, #e0e0e0);
+  --cds-field: var(--cds-field-01, #ffffff);
+  --cds-field-hover: var(--cds-field-hover-01, #e8e8e8);
+  --cds-border-subtle: var(--cds-border-subtle-01, #c6c6c6);
+  --cds-border-strong: var(--cds-border-strong-01, #8d8d8d);
+  --cds-border-tile: var(--cds-border-tile-01, #c6c6c6);
+}
+cds-tile > *, cds-clickable-tile > * {
+  --cds-layer: var(--cds-layer-02, #f4f4f4);
+  --cds-layer-hover: var(--cds-layer-hover-02, #e8e8e8);
+  --cds-layer-active: var(--cds-layer-active-02, #c6c6c6);
+  --cds-layer-accent: var(--cds-layer-accent-02, #e0e0e0);
+  --cds-field: var(--cds-field-02, #f4f4f4);
+  --cds-field-hover: var(--cds-field-hover-02, #e8e8e8);
+  --cds-border-subtle: var(--cds-border-subtle-02, #e0e0e0);
+  --cds-border-strong: var(--cds-border-strong-02, #8d8d8d);
+}
+
+/* Hide the Carbon elements until they are defined, as Carbon's documentation does */
+cds-select:not(:defined), cds-tile:not(:defined), cds-clickable-tile:not(:defined), cds-tag:not(:defined),
+cds-accordion:not(:defined), cds-button:not(:defined) { visibility: hidden; }
+cds-tile, cds-accordion { display: block; }
+
 * { box-sizing: border-box; }
 body {
   margin: 0;
   background: var(--page);
   color: var(--text-primary);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* Carbon body-01 */
+  font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 0.875rem;
+  line-height: 1.42857;
+  letter-spacing: 0.16px;
 }
-header, .filters, main { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
-header { padding-top: 32px; }
-.title-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-h1 { font-size: 28px; font-weight: 600; margin: 0; }
-h2 { font-size: 20px; font-weight: 600; margin: 40px 0 4px; }
-h3 { font-size: 16px; font-weight: 600; margin: 28px 0 8px; }
-.subtitle, .lede { color: var(--text-secondary); margin: 4px 0 16px; max-width: 820px; }
-code { font-size: 13px; }
-button, select {
-  font: inherit;
-  color: var(--text-primary);
-  background: var(--surface-1);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 4px 8px;
-}
-button { cursor: pointer; }
-.filters {
-  display: flex; flex-wrap: wrap; gap: 16px; align-items: center;
-  padding-top: 12px; padding-bottom: 12px;
-  position: sticky; top: 0; background: var(--page); z-index: 2;
+a { color: var(--link); }
+code, pre { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+code { font-size: 0.8125rem; letter-spacing: 0; }
+
+.page-header, .filters, main { max-width: 1584px; margin: 0 auto; padding: 0 var(--cds-spacing-07, 2rem); }
+.page-header { padding-top: var(--cds-spacing-07, 2rem); padding-bottom: var(--cds-spacing-03, 0.5rem); }
+.title-row { display: flex; align-items: center; justify-content: space-between; gap: var(--cds-spacing-05, 1rem); }
+/* Carbon heading-05, heading-04, heading-02 */
+h1 { font-size: 2rem; font-weight: 400; line-height: 1.25; letter-spacing: 0; margin: 0; }
+h2 { font-size: 1.75rem; font-weight: 400; line-height: 1.28572; letter-spacing: 0; margin: var(--cds-spacing-09, 3rem) 0 var(--cds-spacing-03, 0.5rem); }
+h3 { font-size: 1rem; font-weight: 600; line-height: 1.5; letter-spacing: 0; margin: var(--cds-spacing-07, 2rem) 0 var(--cds-spacing-03, 0.5rem); }
+.subtitle, .lede { color: var(--text-secondary); margin: var(--cds-spacing-02, 0.25rem) 0 var(--cds-spacing-05, 1rem); max-width: 52rem; }
+
+/* ---------- filters ---------- */
+.filters-bar {
+  position: sticky; top: 0; z-index: 5;
+  background: var(--page);
   border-bottom: 1px solid var(--border);
 }
-.filters label { color: var(--text-secondary); display: flex; gap: 8px; align-items: center; }
-
-.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 24px; }
-.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-.tile .label { color: var(--text-secondary); font-size: 13px; }
-.tile .value { font-size: 30px; font-weight: 600; margin: 4px 0; }
-.tile .note { color: var(--text-secondary); font-size: 13px; }
-
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
-.card {
-  margin: 0 0 16px; background: var(--surface-1); border: 1px solid var(--border);
-  border-radius: 12px; padding: 16px;
+.filters {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--cds-spacing-03, 0.5rem) var(--cds-spacing-06, 1.5rem);
+  padding-top: var(--cds-spacing-03, 0.5rem); padding-bottom: var(--cds-spacing-03, 0.5rem);
 }
-.card figcaption { font-weight: 600; }
-.card .chart-subtitle { color: var(--text-secondary); font-size: 13px; margin: 2px 0 8px; }
-.card svg { display: block; width: 100%; height: auto; overflow: visible; }
-.card .empty { color: var(--text-secondary); padding: 24px 0; }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--text-secondary); font-size: 13px; margin: 4px 0 8px; }
+.filters cds-select { display: inline-block; width: auto; max-width: 100%; flex: 0 1 auto; }
+@media (max-width: 1055px) {
+  /* Where the filters wrap to several rows they take too much of the screen to stay at the top */
+  .filters-bar { position: static; }
+}
+
+/* ---------- summary of the pull requests ---------- */
+#summary h2 { margin-top: var(--cds-spacing-07, 2rem); }
+/* Tiles have one width everywhere; a track is as wide as its tiles, so small tracks share a row */
+#summary-tiles { --tile: 11.5rem; --tile-gap: var(--cds-spacing-03, 0.5rem); display: flex; flex-wrap: wrap; gap: 0 var(--cds-spacing-07, 2rem); }
+.track {
+  margin-bottom: var(--cds-spacing-05, 1rem); max-width: 100%;
+  width: calc(var(--count) * var(--tile) + (var(--count) - 1) * var(--tile-gap));
+}
+.fork-note { flex: 1 0 100%; }
+.track-title {
+  display: flex; align-items: baseline; gap: var(--cds-spacing-03, 0.5rem);
+  font-size: 0.875rem; font-weight: 600; line-height: 1.28572; letter-spacing: 0.16px;
+  margin: 0 0 var(--cds-spacing-03, 0.5rem);
+}
+.track-count { color: var(--text-secondary); font-weight: 400; }
+.pr-tiles {
+  display: grid; gap: var(--tile-gap);
+  grid-template-columns: repeat(auto-fill, minmax(min(var(--tile), 100%), 1fr));
+}
+@media (max-width: 671px) {
+  #summary-tiles { --tile: 9.5rem; }
+}
+.pr-tile { height: 100%; }
+.pr-tile-top { display: flex; align-items: center; justify-content: space-between; gap: var(--cds-spacing-03, 0.5rem); }
+.pr-tile-top cds-tag { margin: 0; }
+.pr-tile .pr-id { font-size: 1rem; }
+.pr-tile-title {
+  margin: var(--cds-spacing-02, 0.25rem) 0 var(--cds-spacing-04, 0.75rem);
+  font-weight: 600; min-height: calc(3 * 1.28572em); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.pr-effect-value { font-size: 1.25rem; line-height: 1.4; font-variant-numeric: tabular-nums; }
+.pr-effect-value.good { color: var(--good); }
+.pr-effect-value.bad { color: var(--bad); }
+.pr-effect-label { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.33333; letter-spacing: 0.32px; }
+.pr-tile-meta { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.33333; letter-spacing: 0.32px; margin-top: var(--cds-spacing-04, 0.75rem); }
+.fork-note { color: var(--text-secondary); margin: var(--cds-spacing-03, 0.5rem) 0 0; }
+
+/* ---------- the two columns ---------- */
+.columns {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0 var(--cds-spacing-07, 2rem); align-items: start;
+}
+@media (max-width: 1055px) {
+  .columns { grid-template-columns: minmax(0, 1fr); }
+}
+.column > h2 { margin-top: var(--cds-spacing-08, 2.5rem); }
+.column .lede { min-height: calc(3 * 1.42857em); }
+@media (max-width: 1055px) {
+  .column .lede { min-height: 0; }
+}
+.chart-tile, .headline, .kpi { margin-bottom: var(--cds-spacing-05, 1rem); }
+.chart-filter { display: flex; flex-wrap: wrap; align-items: center; gap: var(--cds-spacing-03, 0.5rem) var(--cds-spacing-05, 1rem); margin: var(--cds-spacing-06, 1.5rem) 0 var(--cds-spacing-03, 0.5rem); }
+.chart-filter .lede { margin: 0; min-height: 0; }
+.chart-filter cds-select { display: inline-block; width: auto; }
+
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0 var(--cds-spacing-05, 1rem); }
+.kpi .label { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.33333; letter-spacing: 0.32px; }
+.kpi .value { font-size: 1.75rem; line-height: 1.28572; margin: var(--cds-spacing-02, 0.25rem) 0; font-variant-numeric: tabular-nums; }
+.kpi .note { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.33333; letter-spacing: 0.32px; }
+.headline p { margin: 0 0 var(--cds-spacing-03, 0.5rem); }
+.headline p:last-child { margin-bottom: 0; }
+
+/* ---------- charts ---------- */
+figure.chart { margin: 0; }
+.chart figcaption { font-weight: 600; }
+.chart-subtitle { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.33333; letter-spacing: 0.32px; margin: var(--cds-spacing-01, 0.125rem) 0 var(--cds-spacing-03, 0.5rem); }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart .empty { color: var(--text-secondary); padding: var(--cds-spacing-06, 1.5rem) 0; }
+.legend { display: flex; flex-wrap: wrap; gap: var(--cds-spacing-02, 0.25rem) var(--cds-spacing-05, 1rem); color: var(--text-secondary); font-size: 0.75rem; letter-spacing: 0.32px; margin: var(--cds-spacing-02, 0.25rem) 0 var(--cds-spacing-03, 0.5rem); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
 .legend .key { width: 16px; height: 2px; border-radius: 1px; display: inline-block; }
-details.table-view { margin-top: 8px; color: var(--text-secondary); font-size: 13px; }
-details.table-view summary { cursor: pointer; }
-table { border-collapse: collapse; margin-top: 8px; font-size: 13px; color: var(--text-primary); }
-th, td { text-align: right; padding: 3px 10px; border-bottom: 1px solid var(--grid); font-variant-numeric: tabular-nums; }
-th:first-child, td:first-child { text-align: left; }
-th { color: var(--text-secondary); font-weight: 500; }
 
-svg text { fill: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* Folds (the table of a chart, a commit message, the raw files), styled like Carbon's accordion */
+details.table-view, .commits details { margin-top: var(--cds-spacing-03, 0.5rem); color: var(--text-secondary); font-size: 0.75rem; letter-spacing: 0.32px; }
+details.table-view summary, .commits details summary { cursor: pointer; list-style: none; display: inline-flex; align-items: center; gap: 6px; }
+details.table-view summary::-webkit-details-marker, .commits details summary::-webkit-details-marker { display: none; }
+details.table-view summary::before, .commits details summary::before {
+  content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform 110ms cubic-bezier(0.2, 0, 0.38, 0.9);
+}
+details[open].table-view > summary::before, .commits details[open] > summary::before { transform: rotate(45deg); }
+details.table-view summary:hover, .commits details summary:hover { color: var(--text-primary); }
+.table-scroll { overflow-x: auto; }
+table { border-collapse: collapse; margin-top: var(--cds-spacing-03, 0.5rem); font-size: 0.75rem; color: var(--text-primary); }
+th, td { text-align: right; padding: 4px 10px; border-bottom: 1px solid var(--grid); font-variant-numeric: tabular-nums; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--text-secondary); font-weight: 600; background: var(--surface-2); }
+
+svg text { fill: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; letter-spacing: 0; }
 svg .value-label { fill: var(--text-primary); font-size: 11px; }
 svg .gridline { stroke: var(--grid); stroke-width: 1; }
 svg .axis { stroke: var(--axis); stroke-width: 1; }
 svg .crosshair { stroke: var(--axis); stroke-width: 1; }
 svg .hit { fill: transparent; cursor: default; }
+svg .hit:focus { outline: none; }
 svg .bar:hover, svg .bar.active { opacity: 0.8; }
 
 .tooltip {
   position: fixed; z-index: 10; pointer-events: none; max-width: 360px;
   background: var(--surface-1); color: var(--text-primary);
-  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12); font-size: 13px;
+  border: 1px solid var(--border); padding: var(--cds-spacing-03, 0.5rem) var(--cds-spacing-04, 0.75rem);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); font-size: 0.75rem; letter-spacing: 0.32px;
 }
 .tooltip .title { color: var(--text-secondary); margin-bottom: 4px; }
 .tooltip .row { display: flex; align-items: center; gap: 8px; }
 .tooltip .row strong { font-variant-numeric: tabular-nums; }
 .tooltip .key { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
 
+/* ---------- the pull requests and their commits ---------- */
+.prs { list-style: none; padding: 0; margin: 0 0 var(--cds-spacing-03, 0.5rem); }
+.pr { margin-bottom: var(--cds-spacing-03, 0.5rem); scroll-margin-top: 7rem; }
+.pr:target .pr-card { outline: 2px solid var(--cds-focus, #0f62fe); outline-offset: -2px; }
+.pr-head { display: flex; flex-wrap: wrap; gap: var(--cds-spacing-02, 0.25rem) var(--cds-spacing-04, 0.75rem); align-items: center; }
+.pr-id { color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: 600; }
+.pr-title { font-weight: 600; font-size: 1rem; line-height: 1.375; }
+.pr-head cds-tag { margin: 0; }
+.pr-summary { margin: var(--cds-spacing-03, 0.5rem) 0 0; max-width: 56rem; }
+.pr-work { margin: var(--cds-spacing-03, 0.5rem) 0 0; max-width: 56rem; color: var(--text-secondary); }
+.pr-card cds-accordion { margin-top: var(--cds-spacing-04, 0.75rem); }
+.pr-card cds-accordion-item::part(content) { padding-inline-end: var(--cds-spacing-05, 1rem); }
 .commits { list-style: none; padding: 0; margin: 0; }
-.commits li { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 8px; }
-.commit-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.commits li { background: var(--surface-2); padding: var(--cds-spacing-04, 0.75rem) var(--cds-spacing-05, 1rem); margin-bottom: 2px; }
+#plan > .commits li { background: var(--surface-1); }
+.commit-head { display: flex; flex-wrap: wrap; gap: var(--cds-spacing-02, 0.25rem) var(--cds-spacing-04, 0.75rem); align-items: baseline; }
 .commit-head .index { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .commit-head .subject { font-weight: 600; }
-.commit-meta { color: var(--text-secondary); font-size: 13px; }
-.deltas { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 13px; }
+.commit-meta { color: var(--text-secondary); font-size: 0.75rem; letter-spacing: 0.32px; margin-top: var(--cds-spacing-02, 0.25rem); }
+.deltas { display: flex; flex-wrap: wrap; gap: var(--cds-spacing-02, 0.25rem) var(--cds-spacing-04, 0.75rem); margin-top: var(--cds-spacing-03, 0.5rem); font-size: 0.75rem; letter-spacing: 0.32px; }
 .delta { color: var(--text-secondary); }
 .delta strong { font-variant-numeric: tabular-nums; }
 .delta.good strong { color: var(--good); }
 .delta.bad strong { color: var(--bad); }
-.commits details { margin-top: 6px; }
-.commits details summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
-.commits pre { white-space: pre-wrap; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 6px 0 0; }
-#method p, #method li { max-width: 820px; }
-.notes ul { max-width: 820px; padding-left: 20px; margin: 0 0 8px; }
+.commits pre { white-space: pre-wrap; font-size: 0.75rem; line-height: 1.45; color: var(--text-primary); margin: 6px 0 0; }
+
+/* ---------- notes, method and how to contribute ---------- */
+#method p, #method li { max-width: 52rem; }
+.notes ul { max-width: 52rem; padding-left: 20px; margin: 0 0 8px; }
 .notes li { margin-bottom: 6px; }
-.notes .card p { margin: 0 0 8px; max-width: 820px; }
-.prs { list-style: none; padding: 0; margin: 0 0 8px; }
-.pr { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; }
-.pr-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
-.pr-id { color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: 600; }
-.pr-title { font-weight: 600; font-size: 15px; }
-.pr-status { font-size: 12px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; }
-.pr-status.status-proposed, .pr-status.status-open, .pr-status.status-merged { color: var(--text-primary); }
-.pr-summary { margin: 6px 0 0; max-width: 900px; }
-.pr-work { margin: 6px 0 0; max-width: 900px; color: var(--text-secondary); }
-.pr-commits { margin-top: 8px; }
-.pr-commits > summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
-.pr-commits .commits { margin-top: 8px; }
-.steps { max-width: 820px; padding-left: 20px; }
-.steps li { margin-bottom: 12px; }
-.steps pre { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin: 6px 0; overflow-x: auto;
-  font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .notes caption { caption-side: top; text-align: left; font-weight: 400; padding-bottom: 4px; }
-footer { color: var(--text-secondary); font-size: 13px; max-width: 1180px; margin: 40px auto; padding: 0 24px; }
+.steps { max-width: 52rem; padding-left: 20px; }
+.steps li { margin-bottom: 12px; }
+.steps pre {
+  background: var(--surface-1); border-left: 2px solid var(--border); padding: 10px 12px; margin: 6px 0;
+  overflow-x: auto; font-size: 0.8125rem; line-height: 1.45;
+}
+main { padding-bottom: var(--cds-spacing-10, 4rem); }
+footer { color: var(--text-secondary); font-size: 0.75rem; max-width: 1584px; margin: 40px auto; padding: 0 var(--cds-spacing-07, 2rem); }
+@media (max-width: 671px) {
+  .page-header, .filters, main { padding-left: var(--cds-spacing-05, 1rem); padding-right: var(--cds-spacing-05, 1rem); }
+}

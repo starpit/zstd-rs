@@ -4,67 +4,87 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ruzstd performance</title>
+<!-- IBM Carbon: web components (pinned, IBM's CDN as documented in the package's README) and the
+     IBM Plex typefaces. The theme tokens are loaded by app.js from @carbon/themes. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ibm/plex-sans@1.1.0/css/ibm-plex-sans-default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ibm/plex-mono@2.5.0/css/ibm-plex-mono-default.min.css">
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/button.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/select.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/tile.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/tag.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/accordion.min.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="viz-root">
-<header>
+<header class="page-header">
   <div class="title-row">
     <h1>ruzstd performance</h1>
-    <button id="theme" type="button" aria-label="Switch between light and dark mode">Dark</button>
+    <cds-button id="theme" kind="ghost" size="sm" aria-label="Switch between light and dark mode">Dark</cds-button>
   </div>
   <p class="subtitle" id="subtitle">Loading the benchmark data…</p>
 </header>
 
-<div class="filters" role="group" aria-label="Filters">
-  <label>OS <select id="os"></select></label>
-  <label>Machine <select id="machine"></select></label>
-  <label>Run <select id="run"></select></label>
-  <label>Input <select id="input"></select></label>
-  <label>Speed as <select id="speed">
-    <option value="mb_per_s_median">MB/s, median</option>
-    <option value="mb_per_s_best">MB/s, best run</option>
-    <option value="cycles_per_byte">Cycles per byte</option>
-    <option value="instructions_per_byte">Instructions per byte</option>
-  </select></label>
-  <label>Commit chart metric <select id="metric">
-    <option value="instructions_per_byte">Instructions per byte</option>
-    <option value="cycles_per_byte">Cycles per byte</option>
-    <option value="mb_per_s_median">Speed (MB/s, median)</option>
-    <option value="ratio">Compressed size (% of input)</option>
-  </select></label>
+<div class="filters-bar">
+  <div class="filters" role="group" aria-label="Filters">
+    <cds-select id="os" inline size="sm" label-text="OS"></cds-select>
+    <cds-select id="machine" inline size="sm" label-text="Machine"></cds-select>
+    <cds-select id="run" inline size="sm" label-text="Run"></cds-select>
+    <cds-select id="input" inline size="sm" label-text="Input"></cds-select>
+    <cds-select id="speed" inline size="sm" label-text="Speed as">
+      <cds-select-item value="mb_per_s_median">MB/s, median</cds-select-item>
+      <cds-select-item value="mb_per_s_best">MB/s, best run</cds-select-item>
+      <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
+      <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
+    </cds-select>
+    <cds-select id="metric" inline size="sm" label-text="Commit chart metric">
+      <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
+      <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
+      <cds-select-item value="mb_per_s_median">Speed (MB/s, median)</cds-select-item>
+      <cds-select-item value="ratio">Compressed size (% of input)</cds-select-item>
+    </cds-select>
+  </div>
 </div>
 
 <main>
-  <section class="kpis" id="kpis" aria-label="Headline numbers"></section>
-
-  <section>
-    <h2>Compression against libzstd and the ruzstd release</h2>
-    <p class="lede">Each ruzstd level next to the libzstd level it is modeled on: <code>Fastest</code>
-      / 1, <code>Default</code> / 3, <code>Better</code> / 7, <code>Best</code> / 11, and next to the
-      latest ruzstd release from crates.io where it has the level (– where it doesn't). From the
-      chosen run of the suite.</p>
-    <div class="grid">
-      <figure class="card" id="chart-size"></figure>
-      <figure class="card" id="chart-speed"></figure>
-      <figure class="card" id="chart-speed-mt"></figure>
-    </div>
+  <section id="summary" aria-labelledby="summary-title">
+    <h2 id="summary-title">Proposed pull requests</h2>
+    <p class="lede" id="summary-lede"></p>
+    <div id="summary-tiles"></div>
   </section>
 
-  <section>
-    <h2>Decompression</h2>
-    <p class="lede">Decoding frames made by libzstd and by ruzstd, with
-      <code>FrameDecoder::decode_all_to_vec</code> of the commit and of the release, and with libzstd.</p>
-    <figure class="card wide" id="chart-decode"></figure>
-    <p class="lede">Every input of the run, decoding one kind of frame:
-      <label class="inline">Frame <select id="frame"></select></label></p>
-    <figure class="card wide" id="chart-decode-inputs"></figure>
-  </section>
+  <div class="columns">
+    <section class="column" id="decompression" aria-labelledby="decompression-title">
+      <h2 id="decompression-title">Decompression</h2>
+      <p class="lede">Decoding frames made by libzstd and by ruzstd, with
+        <code>FrameDecoder::decode_all_to_vec</code> of the commit and of the release, and with libzstd.</p>
+      <cds-tile class="headline" id="decode-headline"></cds-tile>
+      <div class="kpis" id="kpis-decode" aria-label="Headline numbers of decompression"></div>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-decode"></figure></cds-tile>
+      <div class="chart-filter">
+        <p class="lede">Every input of the run, decoding one kind of frame:</p>
+        <cds-select id="frame" size="sm" hide-label label-text="Frame"></cds-select>
+      </div>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-decode-inputs"></figure></cds-tile>
+    </section>
+
+    <section class="column" id="compression" aria-labelledby="compression-title">
+      <h2 id="compression-title">Compression</h2>
+      <p class="lede">Against libzstd and the ruzstd release: each ruzstd level next to the libzstd
+        level it is modeled on: <code>Fastest</code> / 1, <code>Default</code> / 3, <code>Better</code>
+        / 7, <code>Best</code> / 11, and next to the latest ruzstd release from crates.io where it has
+        the level (– where it doesn't). From the chosen run of the suite.</p>
+      <div class="kpis" id="kpis-compress" aria-label="Headline numbers of compression"></div>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-size"></figure></cds-tile>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-speed"></figure></cds-tile>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-speed-mt"></figure></cds-tile>
+    </section>
+  </div>
 
   <section class="notes" id="decode-status">
     <h2>Decoding: where it stands</h2>
-    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>, measured on an Apple M5. The numbers
-      below come from the chosen machine and run, see the decompression charts above.</p>
-    <div class="card wide" id="decode-headline"></div>
+    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>, measured on an Apple M5. The
+      numbers for the chosen machine and run are at the top of the
+      <a href="#decompression">decompression column</a> above.</p>
 
     <h3>What got it there</h3>
     <p class="lede">All are in the pull requests below. Each is modeled on what libzstd does:</p>
@@ -150,7 +170,7 @@
   </section>
 
   <section id="prs">
-    <h2>Proposed pull requests</h2>
+    <h2>The pull requests in detail</h2>
     <p class="lede" id="plan-lede"></p>
     <div id="plan"></div>
   </section>
@@ -158,13 +178,13 @@
   <section>
     <h2>Commit by commit</h2>
     <p class="lede" id="stack-lede"></p>
-    <figure class="card wide" id="chart-stack-compress"></figure>
-    <figure class="card wide" id="chart-stack-decode"></figure>
+    <cds-tile class="chart-tile"><figure class="chart" id="chart-stack-compress"></figure></cds-tile>
+    <cds-tile class="chart-tile"><figure class="chart" id="chart-stack-decode"></figure></cds-tile>
   </section>
 
   <section>
     <h2>How this was measured</h2>
-    <div id="method"></div>
+    <div class="notes" id="method"></div>
   </section>
 
   <section class="notes" id="contribute">
