@@ -4,90 +4,85 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ruzstd performance</title>
-<!-- IBM Carbon: web components (pinned, IBM's CDN as documented in the package's README) and the
-     IBM Plex typefaces. The theme tokens are loaded by app.js from @carbon/themes. -->
+<!-- IBM Carbon: the web components (pinned, IBM's CDN as documented in the package's README),
+     Carbon Charts' stylesheet (app.js loads its module) and the IBM Plex typefaces. app.js also
+     loads the theme tokens from @carbon/themes. -->
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ibm/plex-sans@1.1.0/css/ibm-plex-sans-default.min.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ibm/plex-mono@2.5.0/css/ibm-plex-mono-default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@carbon/charts@1.27.27/dist/styles.min.css">
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/ui-shell.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/content-switcher.min.js"></script>
 <script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/button.min.js"></script>
 <script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/select.min.js"></script>
 <script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/tile.min.js"></script>
 <script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/tag.min.js"></script>
 <script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/accordion.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/link.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/notification.min.js"></script>
+<script type="module" src="https://1.www.s81c.com/common/carbon/web-components/version/v2.68.0/code-snippet.min.js"></script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="viz-root">
-<header class="page-header">
-  <div class="title-row">
-    <h1>ruzstd performance</h1>
-    <cds-button id="theme" kind="ghost" size="sm" aria-label="Switch between light and dark mode">Dark</cds-button>
+<cds-header aria-label="ruzstd performance">
+  <cds-header-name href="#decompression" prefix="ruzstd">performance</cds-header-name>
+  <div class="header-actions">
+    <cds-header-global-action id="theme" aria-label="Switch to dark mode" tooltip-text="Switch to dark mode">
+      <!-- Carbon's Asleep and Light icons (@carbon/icons, 20 px) -->
+      <svg slot="icon" class="icon-to-dark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="currentColor" width="20" height="20" aria-hidden="true"><path d="M13.5025,5.4136A15.0755,15.0755,0,0,0,25.096,23.6082a11.1134,11.1134,0,0,1-7.9749,3.3893c-.1385,0-.2782.0051-.4178,0A11.0944,11.0944,0,0,1,13.5025,5.4136M14.98,3a1.0024,1.0024,0,0,0-.1746.0156A13.0959,13.0959,0,0,0,16.63,28.9973c.1641.006.3282,0,.4909,0a13.0724,13.0724,0,0,0,10.702-5.5556,1.0094,1.0094,0,0,0-.7833-1.5644A13.08,13.08,0,0,1,15.8892,4.38,1.0149,1.0149,0,0,0,14.98,3Z"/></svg>
+      <svg slot="icon" class="icon-to-light" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="currentColor" width="20" height="20" aria-hidden="true"><path d="M15 2H17V7H15z"/><path d="M21.668 6.854H26.626V8.854H21.668z" transform="rotate(-45 24.147 7.853)"/><path d="M25 15H30V17H25z"/><path d="M23.147 21.668H25.147V26.626H23.147z" transform="rotate(-45 24.147 24.146)"/><path d="M15 25H17V30H15z"/><path d="M5.375 23.147H10.333V25.147H5.375z" transform="rotate(-45 7.853 24.146)"/><path d="M2 15H7V17H2z"/><path d="M6.854 5.375H8.854V10.333H6.854z" transform="rotate(-45 7.854 7.853)"/><path d="M16,12a4,4,0,1,1-4,4,4.0045,4.0045,0,0,1,4-4m0-2a6,6,0,1,0,6,6,6,6,0,0,0-6-6Z"/></svg>
+    </cds-header-global-action>
   </div>
-  <p class="subtitle" id="subtitle">Loading the benchmark data…</p>
-</header>
-
-<div class="filters-bar">
-  <div class="filters" role="group" aria-label="Filters">
-    <cds-select id="os" inline size="sm" label-text="OS"></cds-select>
-    <cds-select id="machine" inline size="sm" label-text="Machine"></cds-select>
-    <cds-select id="run" inline size="sm" label-text="Run"></cds-select>
-    <cds-select id="input" inline size="sm" label-text="Input"></cds-select>
-    <cds-select id="speed" inline size="sm" label-text="Speed as">
-      <cds-select-item value="mb_per_s_median">MB/s, median</cds-select-item>
-      <cds-select-item value="mb_per_s_best">MB/s, best run</cds-select-item>
-      <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
-      <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
-    </cds-select>
-    <cds-select id="metric" inline size="sm" label-text="Commit chart metric">
-      <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
-      <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
-      <cds-select-item value="mb_per_s_median">Speed (MB/s, median)</cds-select-item>
-      <cds-select-item value="ratio">Compressed size (% of input)</cds-select-item>
-    </cds-select>
-  </div>
-</div>
+</cds-header>
 
 <main>
-  <section id="summary" aria-labelledby="summary-title">
-    <h2 id="summary-title">Proposed pull requests</h2>
-    <p class="lede" id="summary-lede"></p>
-    <div id="summary-tiles"></div>
-  </section>
-
-  <div class="columns">
-    <section class="column" id="decompression" aria-labelledby="decompression-title">
-      <h2 id="decompression-title">Decompression</h2>
-      <p class="lede">Decoding frames made by libzstd and by ruzstd, with
-        <code>FrameDecoder::decode_all_to_vec</code> of the commit and of the release, and with libzstd.</p>
-      <cds-tile class="headline" id="decode-headline"></cds-tile>
-      <div class="kpis" id="kpis-decode" aria-label="Headline numbers of decompression"></div>
-      <cds-tile class="chart-tile"><figure class="chart" id="chart-decode"></figure></cds-tile>
-      <div class="chart-filter">
-        <p class="lede">Every input of the run, decoding one kind of frame:</p>
-        <cds-select id="frame" size="sm" hide-label label-text="Frame"></cds-select>
-      </div>
-      <cds-tile class="chart-tile"><figure class="chart" id="chart-decode-inputs"></figure></cds-tile>
-    </section>
-
-    <section class="column" id="compression" aria-labelledby="compression-title">
-      <h2 id="compression-title">Compression</h2>
-      <p class="lede">Against libzstd and the ruzstd release: each ruzstd level next to the libzstd
-        level it is modeled on: <code>Fastest</code> / 1, <code>Default</code> / 3, <code>Better</code>
-        / 7, <code>Best</code> / 11, and next to the latest ruzstd release from crates.io where it has
-        the level (– where it doesn't). From the chosen run of the suite.</p>
-      <div class="kpis" id="kpis-compress" aria-label="Headline numbers of compression"></div>
-      <cds-tile class="chart-tile"><figure class="chart" id="chart-size"></figure></cds-tile>
-      <cds-tile class="chart-tile"><figure class="chart" id="chart-speed"></figure></cds-tile>
-      <cds-tile class="chart-tile"><figure class="chart" id="chart-speed-mt"></figure></cds-tile>
-    </section>
+  <div class="intro">
+    <h1>ruzstd performance</h1>
+    <p class="subtitle" id="subtitle">Loading the benchmark data…</p>
   </div>
 
-  <section class="notes" id="decode-status">
-    <h2>Decoding: where it stands</h2>
-    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>, measured on an Apple M5. The
-      numbers for the chosen machine and run are at the top of the
-      <a href="#decompression">decompression column</a> above.</p>
+  <cds-content-switcher id="tabs" value="decompression" size="lg" aria-label="What to show">
+    <cds-content-switcher-item value="decompression" target="panel-decompression" selected>Decompression</cds-content-switcher-item>
+    <cds-content-switcher-item value="compression" target="panel-compression">Compression</cds-content-switcher-item>
+    <cds-content-switcher-item value="prs" target="panel-prs">Proposed PRs</cds-content-switcher-item>
+  </cds-content-switcher>
+
+  <!-- Shown above the decompression and the compression panel; one set of selects, so they share their state -->
+  <div class="filters-bar" id="filters-bar">
+    <div class="filters" role="group" aria-label="Filters">
+      <cds-select id="os" size="sm" label-text="OS"></cds-select>
+      <cds-select id="machine" size="sm" label-text="Machine"></cds-select>
+      <cds-select id="run" size="sm" label-text="Run"></cds-select>
+      <cds-select id="input" size="sm" label-text="Input"></cds-select>
+      <cds-select id="speed" size="sm" label-text="Speed as">
+        <cds-select-item value="mb_per_s_median">MB/s, median</cds-select-item>
+        <cds-select-item value="mb_per_s_best">MB/s, best run</cds-select-item>
+        <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
+        <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
+      </cds-select>
+    </div>
+  </div>
+
+  <section class="panel" id="panel-decompression" role="tabpanel" aria-label="Decompression">
+    <p class="lede">Decoding frames made by libzstd and by ruzstd, with
+      <code>FrameDecoder::decode_all_to_vec</code> of the commit and of the release, and with libzstd.</p>
+    <div class="kpis kpis-decode">
+      <cds-tile class="headline" id="decode-headline"></cds-tile>
+      <div class="kpis-inner" id="kpis-decode"></div>
+    </div>
+    <cds-tile class="chart-tile"><figure class="chart" id="chart-decode"></figure></cds-tile>
+    <div class="chart-filter">
+      <p class="lede">Every input of the run, decoding one kind of frame:</p>
+      <cds-select id="frame" size="sm" hide-label label-text="Frame"></cds-select>
+    </div>
+    <cds-tile class="chart-tile"><figure class="chart" id="chart-decode-inputs"></figure></cds-tile>
+
+    <section class="notes" id="decode-status" aria-labelledby="decode-status-title">
+      <h2 id="decode-status-title">Decoding: where it stands</h2>
+      <cds-inline-notification kind="info" low-contrast hide-close-button
+        title="Notes from 2026-11-27" subtitle="At 5edc88a, measured on an Apple M5. The numbers for the chosen machine and run are above."></cds-inline-notification>
 
     <h3>What got it there</h3>
-    <p class="lede">All are in the pull requests below. Each is modeled on what libzstd does:</p>
+    <p class="lede">All are in the proposed pull requests. Each is modeled on what libzstd does:</p>
     <ul>
       <li><strong>Writing straight into the output.</strong> <code>decode_all_to_vec</code>
         decodes into the Vec's spare capacity instead of a ring buffer. Sequences are executed
@@ -167,50 +162,84 @@
         with <code>decode_all_to_vec</code>, <code>decode_all</code> and
         <code>StreamingDecoder</code>. Nothing panicked, and the three agreed on every frame.</li>
     </ul>
+    </section>
   </section>
 
-  <section id="prs">
-    <h2>The pull requests in detail</h2>
-    <p class="lede" id="plan-lede"></p>
-    <div id="plan"></div>
+  <section class="panel" id="panel-compression" role="tabpanel" aria-label="Compression" hidden>
+    <p class="lede">Against libzstd and the ruzstd release: each ruzstd level next to the libzstd
+      level it is modeled on: <code>Fastest</code> / 1, <code>Default</code> / 3, <code>Better</code>
+      / 7, <code>Best</code> / 11, and next to the latest ruzstd release from crates.io where it has
+      the level. From the chosen run of the suite.</p>
+    <div class="kpis" id="kpis-compress"></div>
+    <div class="chart-grid">
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-size"></figure></cds-tile>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-speed"></figure></cds-tile>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-speed-mt"></figure></cds-tile>
+    </div>
   </section>
 
-  <section>
-    <h2>Commit by commit</h2>
-    <p class="lede" id="stack-lede"></p>
-    <cds-tile class="chart-tile"><figure class="chart" id="chart-stack-compress"></figure></cds-tile>
-    <cds-tile class="chart-tile"><figure class="chart" id="chart-stack-decode"></figure></cds-tile>
+  <section class="panel" id="panel-prs" role="tabpanel" aria-label="Proposed pull requests" hidden>
+    <div class="filters-bar">
+      <div class="filters" role="group" aria-label="Commit chart metric">
+        <cds-select id="metric" size="sm" label-text="Commit chart metric">
+          <cds-select-item value="instructions_per_byte">Instructions per byte</cds-select-item>
+          <cds-select-item value="cycles_per_byte">Cycles per byte</cds-select-item>
+          <cds-select-item value="mb_per_s_median">Speed (MB/s, median)</cds-select-item>
+          <cds-select-item value="ratio">Compressed size (% of input)</cds-select-item>
+        </cds-select>
+      </div>
+    </div>
+    <div id="stack-note"></div>
+
+    <section id="summary" aria-labelledby="summary-title">
+      <h2 id="summary-title">Proposed pull requests</h2>
+      <p class="lede" id="summary-lede"></p>
+      <div id="summary-tiles"></div>
+    </section>
+
+    <section id="pr-details" aria-labelledby="pr-details-title">
+      <h2 id="pr-details-title">The pull requests in detail</h2>
+      <p class="lede" id="plan-lede"></p>
+      <div id="plan"></div>
+    </section>
+
+    <section id="stack" aria-labelledby="stack-title">
+      <h2 id="stack-title">Commit by commit</h2>
+      <p class="lede" id="stack-lede"></p>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-stack-compress"></figure></cds-tile>
+      <cds-tile class="chart-tile"><figure class="chart" id="chart-stack-decode"></figure></cds-tile>
+    </section>
   </section>
 
-  <section>
-    <h2>How this was measured</h2>
-    <div class="notes" id="method"></div>
+  <section id="method" aria-labelledby="method-title">
+    <h2 id="method-title">How this was measured</h2>
+    <div class="notes" id="method-body"></div>
   </section>
 
-  <section class="notes" id="contribute">
-    <h2>Run it on your machine</h2>
+  <section class="notes" id="contribute" aria-labelledby="contribute-title">
+    <h2 id="contribute-title">Run it on your machine</h2>
     <p class="lede">Results from other machines and operating systems are welcome: each machine
-      gets its own entry in the OS and machine filters above.</p>
+      gets its own entry in the OS and machine filters.</p>
     <ol class="steps">
       <li><strong>What you need:</strong> Rust 1.87 or newer, a C compiler (the <code>zstd</code>
         crate builds libzstd), git, and for the corpus bash, curl and unzip. Linux, macOS and
         Windows should all work. macOS and Linux have been tried so far. On Windows, run the
         scripts in Git Bash or WSL, or download the corpus yourself (see step 3).</li>
       <li><strong>Get the code:</strong>
-        <pre><code>git clone <span data-fill="repo">https://github.com/starpit/zstd-rs</span>
+        <cds-code-snippet type="multi">git clone <span data-fill="repo">https://github.com/starpit/zstd-rs</span>
 cd zstd-rs
-git checkout <span data-fill="branch">perf/encode-decode</span></code></pre></li>
+git checkout <span data-fill="branch">perf/encode-decode</span></cds-code-snippet></li>
       <li><strong>Get the Silesia corpus</strong> (210 MB, not committed; the Silesia charts need
         it). Without it the run only measures the small built-in inputs.
-        <pre><code>scripts/fetch-corpus.sh</code></pre>
+        <cds-code-snippet type="single">scripts/fetch-corpus.sh</cds-code-snippet>
         It unpacks <code>silesia.zip</code> from
-        <a href="https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia">the Silesia corpus page</a>
+        <cds-link href="https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia">the Silesia corpus page</cds-link>
         into <code>bench-data/corpus/silesia/</code>.</li>
       <li><strong>Run the suite.</strong> Choose a short name for the machine, like
         <code>linux-ryzen-7950x</code>, and use it again for later runs. Close what you can,
         and plug in a laptop: other load makes the times noisy.
-        <pre><code>cd ruzstd
-RUZSTD_BENCH_MACHINE=linux-ryzen-7950x cargo bench --bench suite</code></pre>
+        <cds-code-snippet type="multi">cd ruzstd
+RUZSTD_BENCH_MACHINE=linux-ryzen-7950x cargo bench --bench suite</cds-code-snippet>
         On Windows in PowerShell: <code>$env:RUZSTD_BENCH_MACHINE="windows-…"; cargo bench --bench suite</code>.
         A full run took about 20 minutes on a 10-core Apple M5 and writes
         <code>bench-data/&lt;name&gt;/runs/&lt;commit&gt;-full.json</code>. For a quick try first, add
@@ -221,13 +250,13 @@ RUZSTD_BENCH_MACHINE=linux-ryzen-7950x cargo bench --bench suite</code></pre>
         commit with the quick profile. It builds each commit, so it takes an hour or more, and can
         be stopped and started again.</li>
       <li><strong>Look at it:</strong>
-        <pre><code>scripts/build-site.py
-python3 -m http.server -d site 8000</code></pre>
+        <cds-code-snippet type="multi">scripts/build-site.py
+python3 -m http.server -d site 8000</cds-code-snippet>
         then open <code>http://localhost:8000</code>.</li>
       <li><strong>Send it:</strong> commit <code>bench-data/&lt;name&gt;/</code> (git ignores the
         corpus) on a fork, and open a pull request against
         <code data-fill="branch">perf/encode-decode</code> of
-        <a data-fill="repo-link" href="https://github.com/starpit/zstd-rs">starpit/zstd-rs</a>.
+        <cds-link data-fill="repo-link" href="https://github.com/starpit/zstd-rs">starpit/zstd-rs</cds-link>.
         The files contain the name you chose, the OS, architecture, CPU model, number of cores,
         the Rust version, the commit and the measurements. They contain no hostname, user name
         or paths. See <code>bench-data/README.md</code> for the settings and the format.</li>
@@ -235,7 +264,6 @@ python3 -m http.server -d site 8000</code></pre>
   </section>
 </main>
 
-<div class="tooltip" id="tooltip" role="status" aria-live="polite" hidden></div>
 <script src="app.js"></script>
 </body>
 </html>

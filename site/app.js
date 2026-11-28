@@ -2,7 +2,6 @@
 
 const LEVELS = ["Fastest", "Default", "Better", "Best"];
 const ZSTD_LEVEL = { Fastest: "1", Default: "3", Better: "7", Best: "11" };
-const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)"];
 const METRICS = {
   mb_per_s_median: { label: "MB/s (median)", short: "MB/s", higherIsBetter: true },
   mb_per_s_best: { label: "MB/s (best run)", short: "MB/s", higherIsBetter: true },
@@ -10,17 +9,33 @@ const METRICS = {
   instructions_per_byte: { label: "instructions per byte", short: "instructions/B", higherIsBetter: false },
   ratio: { label: "compressed size (% of input)", short: "size", higherIsBetter: false },
 };
-const SVG_NS = "http://www.w3.org/2000/svg";
+
+/** Carbon Charts, pinned like the components in index.html (loaded by main) */
+const CARBON_CHARTS = "https://cdn.jsdelivr.net/npm/@carbon/charts@1.27.27/+esm";
+let Charts = null;
+
+/** The series colors: the first hues of Carbon's categorical palette (purple, cyan, teal,
+ * yellow), at the steps that pass the palette checks (lightness band, chroma, color vision
+ * deficiency and normal vision separation of every pair, contrast) on the light and on the dark
+ * chart surfaces. A series keeps its slot whatever else is shown: color follows the entity. */
+const PALETTE = {
+  light: ["#8a3ffc", "#0072c3", "#009d9a", "#b28600"], // purple 60, cyan 60, teal 50, yellow 50
+  dark: ["#a56eff", "#0072c3", "#009d9a", "#b28600"], // purple 50, cyan 60, teal 50, yellow 50
+};
+
+function seriesColor(slot) {
+  return PALETTE[isDark() ? "dark" : "light"][slot];
+}
 
 let data = null;
 const state = { os: "all", machine: null, run: null, input: null, speed: "mb_per_s_median", metric: "mb_per_s_median", frame: "zstd-3" };
 
-/** The implementations compared, each with a fixed color, in the order of their bars: from the
- * release, to the commit, to libzstd */
+/** The implementations compared, each with a fixed color slot, in the order of their bars: from
+ * the release, to the commit, to libzstd */
 const IMPLEMENTATIONS = {
-  "ruzstd-release": { color: SERIES[2], name: (run) => `ruzstd ${run && run.release ? run.release : "release"} (crates.io)` },
-  ruzstd: { color: SERIES[0], name: (run) => `ruzstd ${run ? run.commit.slice(0, 7) : ""}`.trim() },
-  zstd: { color: SERIES[1], name: () => "libzstd" },
+  "ruzstd-release": { slot: 0, name: (run) => `ruzstd ${run && run.release ? run.release : "release"} (crates.io)` },
+  ruzstd: { slot: 1, name: (run) => `ruzstd ${run ? run.commit.slice(0, 7) : ""}`.trim() },
+  zstd: { slot: 2, name: () => "libzstd" },
 };
 
 // ---------- small helpers ----------
@@ -36,13 +51,6 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-function svg(tag, attrs = {}, text) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 function fmt(value, digits) {
   if (value === null || value === undefined || Number.isNaN(value)) return "–";
   const abs = Math.abs(value);
@@ -50,321 +58,187 @@ function fmt(value, digits) {
   return value.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 }
 
-/** Round axis ticks from 0 to at least `max`: about four steps of 1, 2, 2.5 or 5 times a power of ten */
-function niceTicks(max) {
-  if (!(max > 0)) return [0, 1];
-  const rough = max / 4;
-  const exp = Math.pow(10, Math.floor(Math.log10(rough)));
-  const step = [1, 2, 2.5, 5, 10].map((m) => m * exp).find((s) => s >= rough);
-  const ticks = [];
-  for (let v = 0; v < max + step * 0.999; v += step) ticks.push(v);
-  return ticks;
-}
-
-/** Axis ticks: whole numbers in full (with separators), one decimal only where a step needs it */
-function tickFormat(value) {
-  return value.toLocaleString("en-US", { maximumFractionDigits: Number.isInteger(value) ? 0 : 1 });
-}
-
 function pct(value) {
   return `${value > 0 ? "+" : value < 0 ? "−" : "±"}${fmt(Math.abs(value), 1)}%`;
 }
 
-const tooltip = document.getElementById("tooltip");
-
-function showTooltip(event, title, rows) {
-  tooltip.replaceChildren(el("div", { class: "title", text: title }));
-  for (const row of rows) {
-    const line = el("div", { class: "row" });
-    if (row.color) {
-      const key = el("span", { class: "key" });
-      key.style.background = row.color;
-      line.append(key);
-    }
-    line.append(el("strong", { text: row.value }), el("span", { text: row.name }));
-    tooltip.append(line);
-  }
-  tooltip.hidden = false;
-  const x = Math.min(event.clientX + 14, window.innerWidth - tooltip.offsetWidth - 8);
-  const y = Math.min(event.clientY + 14, window.innerHeight - tooltip.offsetHeight - 8);
-  tooltip.style.left = `${x}px`;
-  tooltip.style.top = `${y}px`;
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
-function hideTooltip() {
-  tooltip.hidden = true;
+/** A Carbon link */
+function link(href, text) {
+  return el("cds-link", { href, text });
 }
 
-function legend(series, kind) {
-  const box = el("div", { class: "legend" });
-  for (const s of series) {
-    const mark = el("span", { class: kind === "line" ? "key" : "swatch" });
-    mark.style.background = s.color;
-    box.append(el("span", {}, [mark, document.createTextNode(s.name)]));
-  }
-  return box;
-}
-
-function tableView(headers, rows) {
-  const table = el("table");
-  table.append(el("tr", {}, headers.map((h) => el("th", { text: h }))));
-  for (const row of rows) table.append(el("tr", {}, row.map((c) => el("td", { text: c }))));
-  return el("details", { class: "table-view" }, [el("summary", { text: "Table" }), el("div", { class: "table-scroll" }, [table])]);
-}
-
-/** The width a chart has in its figure, in CSS pixels: charts are drawn at that width so their
- * text keeps its size in the narrow columns too */
-function chartWidth(figure, fallback) {
-  const width = Math.floor(figure.clientWidth);
-  return width > 0 ? width : fallback;
-}
-
-function header(figure, title, subtitle) {
-  figure.replaceChildren(el("figcaption", { text: title }));
-  if (subtitle) figure.append(el("div", { class: "chart-subtitle", text: subtitle }));
+/** A Carbon accordion with one item, folded */
+function fold(title, content, size = "sm") {
+  return el("cds-accordion", { size }, [
+    el("cds-accordion-item", {}, [el("span", { slot: "title", text: title }), content]),
+  ]);
 }
 
 // ---------- charts ----------
 
-/** Grouped columns: one group per category, one column per series. Values may be null. */
-function columnChart(figure, { title, subtitle, categories, series, format, unit }) {
-  const width = chartWidth(figure, 400);
-  header(figure, title, subtitle);
-  const all = series.flatMap((s) => s.values).filter((v) => v !== null);
-  if (all.length === 0) {
-    figure.append(el("div", { class: "empty", text: "No data for this input yet." }));
-    return;
+/** The Carbon charts on the page, by the id of their figure */
+const charts = new Map();
+
+/** The heading of a chart (its title and what it shows) above the chart's holder */
+function chartFrame(figure, title, subtitle) {
+  let head = figure.querySelector(":scope > .chart-head");
+  let holder = figure.querySelector(":scope > .chart-holder");
+  let notes = figure.querySelector(":scope > .chart-notes");
+  if (!holder) {
+    head = el("div", { class: "chart-head" });
+    holder = el("div", { class: "chart-holder" });
+    notes = el("div", { class: "chart-notes" });
+    figure.replaceChildren(head, holder, notes);
   }
-  figure.append(legend(series, "bar"));
-  // Category names that don't fit under their group go on two lines, broken after a hyphen
-  const groupWidth = (width - 56) / categories.length;
-  const lines = (category) => (category.length * 6.6 > groupWidth - 6 ? category.split(/(?<=-)/) : [category]);
-  const extra = 14 * (Math.max(1, ...categories.map((c) => lines(c).length)) - 1);
-  const W = width, H = 250 + extra, left = 48, right = 8, top = 22, bottom = 30 + extra;
-  const plotW = W - left - right, plotH = H - top - bottom;
-  const ticks = niceTicks(Math.max(...all) * 1.1);
-  const max = ticks[ticks.length - 1];
-  const y = (v) => top + plotH - (v / max) * plotH;
-  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });
-  ticks.forEach((v, i) => {
-    root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: left, x2: W - right, y1: y(v), y2: y(v) }));
-    root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, tickFormat(v)));
-  });
-  const groupW = plotW / categories.length;
-  const barW = Math.min(width > 600 ? 40 : 30, (groupW - 16) / series.length - 2);
-  categories.forEach((category, c) => {
-    const groupX = left + c * groupW + (groupW - series.length * (barW + 2) + 2) / 2;
-    const name = svg("text", { "text-anchor": "middle" });
-    lines(category).forEach((line, n) => {
-      name.append(svg("tspan", { x: left + c * groupW + groupW / 2, y: top + plotH + 20 + 14 * n }, line));
-    });
-    root.append(name);
-    series.forEach((s, i) => {
-      const v = s.values[c];
-      const x = groupX + i * (barW + 2);
-      if (v === null) {
-        root.append(svg("text", { x: x + barW / 2, y: y(0) - 4, "text-anchor": "middle" }, "–"));
-        return;
-      }
-      const yTop = y(v), r = Math.min(4, barW / 2, y(0) - yTop);
-      const path = `M${x},${y(0)} V${yTop + r} Q${x},${yTop} ${x + r},${yTop} H${x + barW - r} Q${x + barW},${yTop} ${x + barW},${yTop + r} V${y(0)} Z`;
-      const bar = svg("path", { d: path, class: "bar", fill: s.color });
-      root.append(bar);
-      // Direct labels only where they fit over their column; the tooltip and the table have them all
-      const label = format(v);
-      if (label.length * 6.4 <= barW + 4) {
-        root.append(svg("text", { class: "value-label", x: x + barW / 2, y: yTop - 5, "text-anchor": "middle" }, label));
-      }
-      const hit = svg("rect", { class: "hit", x: x - 1, y: top, width: barW + 2, height: plotH, tabindex: 0 });
-      const show = (event) => {
-        bar.classList.add("active");
-        const rect = hit.getBoundingClientRect();
-        const pointer = event.clientX !== undefined ? event : { clientX: rect.right, clientY: rect.top };
-        showTooltip(pointer, category, series.map((t) => ({
-          color: t.color, name: t.name, value: t.values[c] === null ? "–" : `${format(t.values[c])} ${unit}`,
-        })));
-      };
-      const hide = () => { bar.classList.remove("active"); hideTooltip(); };
-      hit.addEventListener("pointermove", show);
-      hit.addEventListener("pointerleave", hide);
-      hit.addEventListener("focus", show);
-      hit.addEventListener("blur", hide);
-      root.append(hit);
-    });
-  });
-  figure.append(root);
-  figure.append(tableView(["", ...series.map((s) => `${s.name} (${unit})`)],
-    categories.map((category, c) => [category, ...series.map((s) => s.values[c] === null ? "–" : format(s.values[c]))])));
+  head.replaceChildren(el("figcaption", { text: title }));
+  if (subtitle) head.append(el("p", { class: "chart-subtitle", text: subtitle }));
+  notes.replaceChildren();
+  return { holder, notes };
 }
 
-/** Horizontal bars: one row of bars per category, for many categories with long names. `note`
- * gives a text shown at the right of each row (or null). Values may be null. */
-function barRows(figure, { title, subtitle, categories, series, format, unit, note }) {
-  const width = chartWidth(figure, 1100);
-  header(figure, title, subtitle);
-  const all = series.flatMap((s) => s.values).filter((v) => v !== null);
-  if (all.length === 0) {
-    figure.append(el("div", { class: "empty", text: "No data for this run yet." }));
-    return;
+/** Draws (or updates) a Carbon chart of type `Type` in a figure; with no data, says so instead */
+function drawChart(figure, Type, rows, options, empty) {
+  // A new chart each time: updating one in place (model.setOptions, setData) leaves the line
+  // charts without their tooltips. Destroying a chart removes its holder; chartFrame makes another.
+  const old = charts.get(figure.id);
+  if (old) old.destroy();
+  charts.delete(figure.id);
+  const { holder, notes } = chartFrame(figure, options.title, options.subtitle);
+  if (!rows.length) {
+    holder.replaceChildren(el("p", { class: "empty", text: empty }));
+    return notes;
   }
-  figure.append(legend(series, "bar"));
-  const barH = 9, gap = 2, groupGap = 14;
-  const groupH = series.length * (barH + gap) - gap;
-  const narrow = width < 760;
-  const W = width, left = narrow ? 124 : 170, right = narrow ? 96 : 150, top = 8, bottom = 24;
-  const H = top + categories.length * (groupH + groupGap) - groupGap + bottom;
-  const plotW = W - left - right;
-  const ticks = niceTicks(Math.max(...all) * 1.04);
-  const max = ticks[ticks.length - 1];
-  const x = (v) => left + (v / max) * plotW;
-  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });
-  ticks.forEach((v, i) => {
-    root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: x(v), x2: x(v), y1: top, y2: H - bottom }));
-    root.append(svg("text", { x: x(v), y: H - 6, "text-anchor": "middle" }, tickFormat(v)));
-  });
-  categories.forEach((category, c) => {
-    const groupY = top + c * (groupH + groupGap);
-    root.append(svg("text", { x: left - 10, y: groupY + groupH / 2 + 4, "text-anchor": "end" }, category));
-    const text = note && note(c);
-    if (text) root.append(svg("text", { class: "value-label", x: W - right + (narrow ? 8 : 12), y: groupY + groupH / 2 + 4 }, text));
-    series.forEach((s, i) => {
-      const v = s.values[c];
-      const y = groupY + i * (barH + gap);
-      if (v === null) {
-        root.append(svg("text", { x: x(0) + 4, y: y + barH - 1 }, "–"));
-        return;
-      }
-      const w = Math.max(1, x(v) - x(0)), r = Math.min(4, barH / 2, w);
-      const path = `M${x(0)},${y} H${x(0) + w - r} Q${x(0) + w},${y} ${x(0) + w},${y + r} V${y + barH - r} Q${x(0) + w},${y + barH} ${x(0) + w - r},${y + barH} H${x(0)} Z`;
-      const bar = svg("path", { d: path, class: "bar", fill: s.color });
-      root.append(bar);
-      const hit = svg("rect", { class: "hit", x: left, y: y - 1, width: plotW, height: barH + 2, tabindex: 0 });
-      const show = (event) => {
-        bar.classList.add("active");
-        const rect = hit.getBoundingClientRect();
-        const pointer = event.clientX !== undefined ? event : { clientX: rect.left + rect.width / 2, clientY: rect.top };
-        showTooltip(pointer, category, series.map((t) => ({
-          color: t.color, name: t.name, value: t.values[c] === null ? "–" : `${format(t.values[c])} ${unit}`,
-        })));
-      };
-      const hide = () => { bar.classList.remove("active"); hideTooltip(); };
-      hit.addEventListener("pointermove", show);
-      hit.addEventListener("pointerleave", hide);
-      hit.addEventListener("focus", show);
-      hit.addEventListener("blur", hide);
-      root.append(hit);
-    });
-  });
-  figure.append(root);
-  const headers = ["", ...series.map((s) => `${s.name} (${unit})`)];
-  if (note) headers.push("");
-  figure.append(tableView(headers, categories.map((category, c) => [
-    category, ...series.map((s) => s.values[c] === null ? "–" : format(s.values[c])), ...(note ? [note(c) || ""] : []),
-  ])));
+  const full = {
+    ...options,
+    title: undefined,
+    subtitle: undefined,
+    // The theme whose background is the tile the chart sits in (layer 1 of g10 and of g100)
+    theme: isDark() ? "g90" : "white",
+    animations: false,
+    resizable: true,
+    legend: { position: "top", alignment: "left", clickable: true, truncation: { type: "none" }, ...(options.legend || {}) },
+    toolbar: {
+      enabled: true,
+      numberOfIcons: 2,
+      controls: [{ type: "Show as data-table" }, { type: "Make fullscreen" }, { type: "Export as CSV" }, { type: "Export as PNG" }],
+    },
+    accessibility: { svgAriaLabel: options.title },
+    tooltip: { truncation: { type: "none" }, showTotal: false, ...(options.tooltip || {}) },
+    // Carbon reads the label of the series in tooltips and the table from here before tooltip.groupLabel
+    locale: { translations: { group: (options.tooltip && options.tooltip.groupLabel) || "Group" } },
+  };
+  holder.replaceChildren();
+  charts.set(figure.id, new Type(holder, { data: rows, options: full }));
+  return notes;
 }
 
-/** Lines over the commits of the stack, with a crosshair. Values may be null (gaps). */
-function lineChart(figure, { title, subtitle, series, format, unit }) {
-  const width = chartWidth(figure, 1100);
-  header(figure, title, subtitle);
+/** The tooltip of a chart: Carbon's own, with lines of text added below it */
+function tooltipWith(extra) {
+  return (items, html) => {
+    const lines = extra(items).filter(Boolean);
+    return lines.length ? html + lines.map((l) => `<div class="tooltip-note">${escapeHtml(l)}</div>`).join("") : html;
+  };
+}
+
+/** Rows for Carbon Charts from series (each {name, slot, values}) over categories; values may be null */
+function chartRows(categories, series) {
+  return series.flatMap((s) => categories.flatMap((key, i) => (s.values[i] === null ? [] : [{ group: s.name, key, value: s.values[i] }])));
+}
+
+/** Carbon's colors for the series, by their slot */
+function colorScale(series) {
+  return { scale: Object.fromEntries(series.map((s) => [s.name, seriesColor(s.slot)])) };
+}
+
+/** A note for the categories a series has no value for */
+function missingNote(categories, series) {
+  return series.map((s) => {
+    const missing = categories.filter((_, i) => s.values[i] === null);
+    return missing.length && missing.length < categories.length ? `${s.name} has no ${missing.join(", ")}.` : null;
+  }).filter(Boolean);
+}
+
+/** Grouped columns: one group per category, one column per series. `note(category)` gives a line
+ * for the tooltip (or null). */
+function barChart(figure, { title, subtitle, categories, categoryName, groupName, series, format, unit, height = "320px", note, empty = "No data for this input yet." }) {
+  const notes = drawChart(figure, Charts.GroupedBarChart, chartRows(categories, series), {
+    title,
+    subtitle,
+    height,
+    axes: {
+      left: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: (v) => fmt(v, Number.isInteger(v) ? 0 : 1) } },
+      bottom: { mapsTo: "key", scaleType: Charts.ScaleTypes.LABELS, title: categoryName, domain: categories, truncation: { type: "none" } },
+    },
+    bars: { maxWidth: 40 },
+    color: colorScale(series),
+    tooltip: {
+      groupLabel: groupName,
+      valueFormatter: (v) => (typeof v === "number" ? format(v) : v),
+      customHTML: note ? tooltipWith((items) => [note(items[0] && items[0].key)]) : undefined,
+    },
+  }, empty);
+  for (const text of missingNote(categories, series)) notes.append(el("p", { text }));
+}
+
+/** Horizontal grouped bars: one group per category (many, with long names) */
+function horizontalBarChart(figure, { title, subtitle, categories, categoryName, groupName, series, format, unit, note, empty = "No data for this run yet." }) {
+  const notes = drawChart(figure, Charts.GroupedBarChart, chartRows(categories, series), {
+    title,
+    subtitle,
+    height: `${Math.max(320, 100 + categories.length * (series.length * 12 + 26))}px`,
+    axes: {
+      // The first category on top
+      left: { mapsTo: "key", scaleType: Charts.ScaleTypes.LABELS, title: categoryName, domain: [...categories].reverse(), truncation: { type: "none" } },
+      bottom: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: (v) => fmt(v, Number.isInteger(v) ? 0 : 1) } },
+    },
+    color: colorScale(series),
+    tooltip: {
+      groupLabel: groupName,
+      valueFormatter: (v) => (typeof v === "number" ? format(v) : v),
+      customHTML: note ? tooltipWith((items) => [note(items[0] && items[0].key)]) : undefined,
+    },
+  }, empty);
+  for (const text of missingNote(categories, series)) notes.append(el("p", { text }));
+}
+
+/** Lines over the commits of the stack, with gaps where there is no value */
+function lineChart(figure, { title, subtitle, groupName, series, format, unit }) {
   // Up to the last commit any machine measured
   const commits = data.commits.slice(0, (data.measured_until ?? data.commits.length - 1) + 1);
-  series = series.map((s) => ({ ...s, values: s.values.slice(0, commits.length) }));
-  const all = series.flatMap((s) => s.values).filter((v) => v !== null);
-  if (all.length === 0) {
-    figure.append(el("div", { class: "empty", text: "No commit stack measurements for this input on this machine." }));
-    return;
-  }
-  figure.append(legend(series, "line"));
-  const W = width, H = 300, left = 56, right = 110, top = 14, bottom = 34;
-  const plotW = W - left - right, plotH = H - top - bottom;
-  const ticks = niceTicks(Math.max(...all) * 1.04);
-  const max = ticks[ticks.length - 1];
-  const x = (i) => left + (commits.length === 1 ? plotW / 2 : (i / (commits.length - 1)) * plotW);
-  const y = (v) => top + plotH - (v / max) * plotH;
-  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });
-  ticks.forEach((v, i) => {
-    root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: left, x2: W - right, y1: y(v), y2: y(v) }));
-    root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, tickFormat(v)));
-  });
-  const tickEvery = Math.max(1, Math.ceil(commits.length / Math.max(2, Math.min(16, Math.floor(plotW / 36)))));
-  commits.forEach((_, i) => {
-    // Every tickEvery-th commit and the last, leaving out a tick too close to the last
-    const last = commits.length - 1;
-    if ((i % tickEvery === 0 && (i === last || x(last) - x(i) >= 28)) || i === last) {
-      root.append(svg("text", { x: x(i), y: H - 12, "text-anchor": "middle" }, String(i)));
-    }
-  });
-  root.append(svg("text", { x: left, y: H, "text-anchor": "start" }, "commit (0 = base)"));
+  const rows = series.flatMap((s) => commits.map((_, i) => ({ group: s.name, key: i, value: s.values[i] ?? null })));
+  const hasValues = rows.some((r) => r.value !== null);
+  drawChart(figure, Charts.LineChart, hasValues ? rows : [], {
+    title,
+    subtitle,
+    height: "360px",
+    axes: {
+      bottom: { mapsTo: "key", scaleType: Charts.ScaleTypes.LINEAR, title: "commit (0 = base)", domain: [0, commits.length - 1] },
+      left: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: (v) => fmt(v, Number.isInteger(v) ? 0 : 1) } },
+    },
+    points: { radius: 2.5 },
+    color: colorScale(series),
+    tooltip: {
+      groupLabel: groupName,
+      valueFormatter: (v, label) => (typeof v === "number" && label !== "commit (0 = base)" ? format(v) : v),
+      customHTML: (items, html) => {
+        const i = items[0] && items[0].key;
+        const c = commits[i];
+        const head = c ? `<div class="tooltip-commit"><strong>${i === 0 ? "base" : `#${i}`}</strong> <code>${escapeHtml(c.short)}</code> ${escapeHtml(c.subject)}</div>` : "";
+        return head + html;
+      },
+    },
+  }, "No commit stack measurements for this input on this machine.");
+}
 
-  const ends = [];
-  series.forEach((s) => {
-    let d = "";
-    let pen = false;
-    s.values.forEach((v, i) => {
-      if (v === null) { pen = false; return; }
-      d += `${pen ? "L" : "M"}${x(i)},${y(v)} `;
-      pen = true;
-    });
-    root.append(svg("path", { d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
-    // Single points (no line through them) still need a mark
-    s.values.forEach((v, i) => {
-      const isolated = v !== null && (i === 0 || s.values[i - 1] === null) && (i === s.values.length - 1 || s.values[i + 1] === null);
-      if (isolated) root.append(svg("circle", { cx: x(i), cy: y(v), r: 3, fill: s.color }));
-    });
-    const last = s.values.map((v, i) => [v, i]).filter(([v]) => v !== null).pop();
-    if (last) {
-      root.append(svg("circle", { cx: x(last[1]), cy: y(last[0]), r: 4, fill: s.color, stroke: "var(--surface-1)", "stroke-width": 2 }));
-      ends.push({ name: s.name, value: last[0], y: y(last[0]), x: x(last[1]) });
-    }
-  });
-  // Direct labels at the ends, unless they would collide (the legend names the lines anyway)
-  ends.sort((a, b) => a.y - b.y);
-  const collide = ends.some((e, i) => i > 0 && e.y - ends[i - 1].y < 14);
-  if (!collide) {
-    for (const e of ends) {
-      root.append(svg("text", { class: "value-label", x: e.x + 8, y: e.y + 4 }, `${e.name} ${format(e.value)}`));
-    }
-  }
-
-  const cross = svg("line", { class: "crosshair", y1: top, y2: top + plotH, visibility: "hidden" });
-  root.append(cross);
-  const overlay = svg("rect", { class: "hit", x: left - 8, y: top, width: plotW + 16, height: plotH, tabindex: 0 });
-  let focused = commits.length - 1;
-  const showAt = (i, event) => {
-    cross.setAttribute("x1", x(i));
-    cross.setAttribute("x2", x(i));
-    cross.setAttribute("visibility", "visible");
-    const c = commits[i];
-    showTooltip(event, `${i}  ${c.short}  ${c.subject}`, series.map((s) => ({
-      color: s.color, name: s.name, value: s.values[i] === null ? "–" : `${format(s.values[i])} ${unit}`,
-    })));
-  };
-  overlay.addEventListener("pointermove", (event) => {
-    const box = root.getBoundingClientRect();
-    const px = ((event.clientX - box.left) / box.width) * W;
-    focused = Math.max(0, Math.min(commits.length - 1, Math.round(((px - left) / plotW) * (commits.length - 1))));
-    showAt(focused, event);
-  });
-  const hide = () => { cross.setAttribute("visibility", "hidden"); hideTooltip(); };
-  overlay.addEventListener("pointerleave", hide);
-  overlay.addEventListener("blur", hide);
-  overlay.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowLeft") focused = Math.max(0, focused - 1);
-    else if (event.key === "ArrowRight") focused = Math.min(commits.length - 1, focused + 1);
-    else return;
-    event.preventDefault();
-    const box = root.getBoundingClientRect();
-    showAt(focused, { clientX: box.left + (x(focused) / W) * box.width, clientY: box.top + 20 });
-  });
-  overlay.addEventListener("focus", () => {
-    const box = root.getBoundingClientRect();
-    showAt(focused, { clientX: box.left + (x(focused) / W) * box.width, clientY: box.top + 20 });
-  });
-  root.append(overlay);
-  figure.append(root);
-  figure.append(tableView(["#", "commit", ...series.map((s) => `${s.name} (${unit})`)],
-    commits.map((c, i) => [String(i), `${c.short} ${c.subject}`, ...series.map((s) => s.values[i] === null ? "–" : format(s.values[i]))])));
+/** Redraws the charts in the colors of the theme */
+function rethemeCharts() {
+  if (!data || !Charts) return;
+  renderLatest();
+  renderStackCharts();
 }
 
 // ---------- data access ----------
@@ -389,7 +263,7 @@ function speedup(ours, theirs, metric) {
 function implementationSeries(r, values, implementations = Object.keys(IMPLEMENTATIONS)) {
   return implementations
     .filter((impl) => r && r.results.some((x) => x.implementation === impl))
-    .map((impl) => ({ name: IMPLEMENTATIONS[impl].name(r), color: IMPLEMENTATIONS[impl].color, values: values(impl) }));
+    .map((impl) => ({ name: IMPLEMENTATIONS[impl].name(r), slot: IMPLEMENTATIONS[impl].slot, values: values(impl) }));
 }
 
 function speedUnit(metric) {
@@ -505,40 +379,54 @@ function renderLatest() {
   const threads = r ? r.threads : null;
   const perLevel = (threads, metric) => (impl) => LEVELS.map((l) => compress(impl, levelOf(impl, l), threads, metric));
   const speedFormat = (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined);
-  columnChart(document.getElementById("chart-size"), {
+  barChart(document.getElementById("chart-size"), {
     title: "Compressed size",
     subtitle: bytes ? `% of ${input} (${fmt(bytes / 1e6, 1)} MB), lower is better` : "lower is better",
     categories: LEVELS,
+    categoryName: "level",
+    groupName: "implementation",
     series: implementationSeries(r, perLevel(1, "ratio")),
     format: (v) => fmt(v, 1),
     unit: "%",
   });
-  columnChart(document.getElementById("chart-speed"), {
+  barChart(document.getElementById("chart-speed"), {
     title: "Compression speed, one thread",
     subtitle: speedUnit(speed),
     categories: LEVELS,
+    categoryName: "level",
+    groupName: "implementation",
     series: implementationSeries(r, perLevel(1, speed)),
     format: speedFormat,
     unit: METRICS[speed].short,
   });
   // The release has no multithreaded compression
-  columnChart(document.getElementById("chart-speed-mt"), {
+  barChart(document.getElementById("chart-speed-mt"), {
     title: `Compression speed, ${threads ?? "all"} threads`,
     subtitle: `compress_to_vec_parallel vs libzstd -T; ${speedUnit(speed)}`,
     categories: LEVELS,
+    categoryName: "level",
+    groupName: "implementation",
     series: implementationSeries(r, perLevel(threads, speed), ["ruzstd", "zstd"]),
     format: speedFormat,
     unit: METRICS[speed].short,
   });
   const frames = r ? [...new Set(r.results.filter((x) => x.operation === "decompress" && x.input === input).map((x) => x.frame))] : [];
-  columnChart(document.getElementById("chart-decode"), {
+  const decoded = (impl, frame) => metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed);
+  barChart(document.getElementById("chart-decode"), {
     title: `Decompression speed, ${input}`,
     subtitle: `by the frame being decoded; ${speedUnit(speed)}`,
     categories: frames,
-    series: implementationSeries(r, (impl) => frames.map((frame) =>
-      metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed))),
+    categoryName: "frame being decoded",
+    groupName: "implementation",
+    series: implementationSeries(r, (impl) => frames.map((frame) => decoded(impl, frame))),
     format: speedFormat,
     unit: METRICS[speed].short,
+    note: (frame) => {
+      const vsZstd = speedup(decoded("ruzstd", frame), decoded("zstd", frame), speed);
+      const vsRelease = speedup(decoded("ruzstd", frame), decoded("ruzstd-release", frame), speed);
+      return [vsZstd !== null ? `${fmt(vsZstd, 2)}× libzstd's speed` : null, vsRelease !== null ? `${fmt(vsRelease, 1)}× the release's` : null]
+        .filter(Boolean).join(", ") || null;
+    },
   });
   renderDecodeInputs();
 }
@@ -550,16 +438,22 @@ function renderDecodeInputs() {
   const frame = state.frame;
   const inputs = r ? r.inputs.map((i) => i.name) : [];
   const value = (impl, input) => metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed);
-  barRows(document.getElementById("chart-decode-inputs"), {
+  const ratio = (input) => speedup(value("ruzstd", input), value("zstd", input), speed);
+  // Each input's name says how fast ruzstd decodes it relative to libzstd
+  const labels = inputs.map((input) => (ratio(input) === null ? inputLabel(input) : `${inputLabel(input)} · ${fmt(ratio(input), 2)}×`));
+  horizontalBarChart(document.getElementById("chart-decode-inputs"), {
     title: `Decompression speed of ${frame} frames, every input`,
-    subtitle: `${speedUnit(speed)}; on the right ruzstd's speed relative to libzstd`,
-    categories: inputs.map(inputLabel),
+    subtitle: `${speedUnit(speed)}; after each input's name ruzstd's speed relative to libzstd`,
+    categories: labels,
+    categoryName: "input · ruzstd's speed relative to libzstd",
+    groupName: "implementation",
     series: implementationSeries(r, (impl) => inputs.map((input) => value(impl, input))),
     format: (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined),
     unit: METRICS[speed].short,
-    note: (c) => {
-      const ratio = speedup(value("ruzstd", inputs[c]), value("zstd", inputs[c]), speed);
-      return ratio === null ? null : `${fmt(ratio, 2)}× libzstd`;
+    note: (label) => {
+      const input = inputs[labels.indexOf(label)];
+      const x = input === undefined ? null : ratio(input);
+      return x === null ? null : `ruzstd at ${fmt(x, 2)}× libzstd's speed`;
     },
   });
   renderDecodeHeadline();
@@ -641,9 +535,18 @@ function renderStackCharts() {
   const metric = state.metric;
   const info = METRICS[metric];
   const anyCounters = stackOf().some((r) => r && r.counters);
+  // Which machine and input the tab shows, when they aren't the ones chosen under the other tabs
   const other = stackMachineName() !== state.machine;
+  const stackNote = document.getElementById("stack-note");
+  stackNote.replaceChildren();
+  if (other || note) {
+    stackNote.append(el("cds-inline-notification", {
+      kind: "info", "low-contrast": "", "hide-close-button": "",
+      title: `Measured on ${machineLabel(stackMachineName())}, ${input}`,
+      subtitle: [other ? "The chosen machine didn't measure the commits one by one." : "", note ? `The commit stack was not measured on ${state.input}.` : ""].filter(Boolean).join(" "),
+    }));
+  }
   document.getElementById("stack-lede").textContent =
-    (other ? `This machine didn't measure the commits one by one; these are the results of ${machineLabel(stackMachineName())}. ` : ``) +
     `The quick profile of the suite at the base and at every commit, measured with the same harness. ` +
     `Hover a commit for its numbers. Speed is wall clock time and suffers from other load on the machine` +
     (anyCounters ? `; cycles per byte come from the CPU's counters and suffer less, and instructions per byte don't depend on ` +
@@ -652,11 +555,12 @@ function renderStackCharts() {
   const format = metric === "ratio" ? (v) => fmt(v, 1) : (v) => fmt(v);
   const unit = metric === "ratio" ? "%" : info.short;
   lineChart(document.getElementById("chart-stack-compress"), {
+    groupName: "level",
     title: `Compression: ${info.label}`,
     subtitle: `${input}${note}, one thread, ${info.higherIsBetter ? "higher" : "lower"} is better; gaps are levels that didn't exist yet`,
     series: LEVELS.map((level, i) => ({
       name: level,
-      color: SERIES[i],
+      slot: i,
       values: stackSeries((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "compress", level, threads: 1 }), metric)),
     })),
     format,
@@ -666,11 +570,12 @@ function renderStackCharts() {
   const decodeInfo = METRICS[decodeMetric];
   const frames = [["zstd-1", "zstd -1 frames"], ["zstd-3", "zstd -3 frames"], ["ruzstd-Default", "ruzstd Default frames"]];
   lineChart(document.getElementById("chart-stack-decode"), {
+    groupName: "frames",
     title: `Decompression: ${decodeInfo.label}`,
     subtitle: `${input}${note}, ${decodeInfo.higherIsBetter ? "higher" : "lower"} is better`,
     series: frames.map(([frame, name], i) => ({
       name,
-      color: SERIES[i],
+      slot: i,
       values: stackSeries((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "decompress", frame }), decodeMetric)),
     })),
     format: (v) => fmt(v),
@@ -754,7 +659,7 @@ function commitItem(i, input) {
   const hash = el("code", { text: commit.short });
   item.append(el("div", { class: "commit-head" }, [
     el("span", { class: "index", text: i === 0 ? "base" : `#${i}` }),
-    data.repo_url ? el("a", { href: `${data.repo_url}/commit/${commit.commit}` }, [hash]) : hash,
+    data.repo_url ? el("cds-link", { href: `${data.repo_url}/commit/${commit.commit}` }, [hash]) : hash,
     el("span", { class: "subject", text: commit.subject }),
   ]));
   item.append(el("div", {
@@ -769,7 +674,7 @@ function commitItem(i, input) {
     item.append(el("div", { class: "commit-meta", text: "not measured on this machine" }));
   }
   if (commit.body) {
-    item.append(el("details", {}, [el("summary", { text: "Commit message" }), el("pre", { text: commit.body })]));
+    item.append(fold("Commit message", el("pre", { text: commit.body })));
   }
   return item;
 }
@@ -895,7 +800,7 @@ function renderSummary(input) {
   const plan = data.plan;
   if (!plan) {
     lede.replaceChildren(document.createTextNode("No plan for pull requests yet (pr-plan.json); see "),
-      el("a", { href: "#prs", text: "the commits" }), document.createTextNode(" below."));
+      link("#pr-details", "the commits"), document.createTextNode(" below."));
     return;
   }
   const metric = state.metric === "ratio" ? null : METRICS[state.metric];
@@ -913,7 +818,7 @@ function renderSummary(input) {
       const note = el("p", { class: "fork-note" }, [document.createTextNode(`${track.title}, not meant to go upstream: `)]);
       prs.forEach((pr, i) => {
         if (i) note.append(document.createTextNode(", "));
-        note.append(el("a", { href: `#pr-${pr.id}`, text: pr.title }),
+        note.append(link(`#pr-${pr.id}`, pr.title),
           document.createTextNode(` (${pr.commit_indices.length} commit${pr.commit_indices.length === 1 ? "" : "s"})`));
       });
       box.append(note);
@@ -942,7 +847,7 @@ function prCard(pr, input) {
     statusTag(pr.status),
   ]);
   if (pr.upstream_pr && data.plan.upstream) {
-    head.append(el("a", { href: `https://github.com/${data.plan.upstream}/pull/${pr.upstream_pr}`, text: `#${pr.upstream_pr}` }));
+    head.append(link(`https://github.com/${data.plan.upstream}/pull/${pr.upstream_pr}`, `#${pr.upstream_pr}`));
   }
   tile.append(head);
   const meta = [`${commits.length} commit${commits.length === 1 ? "" : "s"}`, `+${insertions} −${deletions}`, authors.join(", ")];
@@ -996,7 +901,7 @@ function renderPlan() {
     if (track.about) {
       const about = el("p", { class: "lede", text: `${track.about} ` });
       for (const n of track.upstream_prs || []) {
-        about.append(el("a", { href: `https://github.com/${plan.upstream}/pull/${n}`, text: `Upstream #${n}` }), document.createTextNode(" "));
+        about.append(link(`https://github.com/${plan.upstream}/pull/${n}`, `Upstream #${n}`), document.createTextNode(" "));
       }
       box.append(about);
     }
@@ -1005,7 +910,7 @@ function renderPlan() {
 }
 
 function renderMethod() {
-  const box = document.getElementById("method");
+  const box = document.getElementById("method-body");
   box.replaceChildren();
   const m = machine();
   const run = window.run() || (m && m.stack.filter(Boolean).pop());
@@ -1024,14 +929,14 @@ function renderMethod() {
   }
   box.append(el("p", {}, [
     document.createTextNode("To reproduce the numbers on another machine and add them to this page, see "),
-    el("a", { href: "#contribute", text: "Run it on your machine" }),
+    link("#contribute", "Run it on your machine"),
     document.createTextNode(" below."),
   ]));
   if (m) {
     const links = el("ul");
     const files = [...m.runs, ...m.stack].filter(Boolean).map((r) => r.file);
-    for (const file of [...new Set(files)]) links.append(el("li", {}, [el("a", { href: file, text: file })]));
-    box.append(el("details", { class: "table-view" }, [el("summary", { text: "Raw result files" }), links]));
+    for (const file of [...new Set(files)]) links.append(el("li", {}, [link(file, file)]));
+    box.append(fold("Raw result files", links));
   }
 }
 
@@ -1046,7 +951,10 @@ function render() {
 // ---------- setup ----------
 
 /** The Carbon web components the page uses; app.js waits for them before it fills them in */
-const CARBON_ELEMENTS = ["cds-select", "cds-select-item", "cds-tile", "cds-clickable-tile", "cds-tag", "cds-accordion", "cds-accordion-item", "cds-button"];
+const CARBON_ELEMENTS = [
+  "cds-header", "cds-header-global-action", "cds-content-switcher", "cds-content-switcher-item", "cds-select", "cds-select-item",
+  "cds-tile", "cds-clickable-tile", "cds-tag", "cds-accordion", "cds-accordion-item", "cds-link", "cds-inline-notification", "cds-code-snippet",
+];
 /** Carbon's color tokens of its four themes, pinned like the components in index.html */
 const CARBON_THEMES = "https://cdn.jsdelivr.net/npm/@carbon/themes@11.86.0/+esm";
 
@@ -1109,8 +1017,10 @@ function applyCarbonTheme() {
     if (typeof value === "string" || typeof value === "number") style.setProperty(`--cds-${carbonThemes.formatTokenName(token)}`, String(value));
   };
   for (const [token, value] of Object.entries(carbonThemes.themes[name])) set(token, value);
-  // The tokens of components (tags, buttons) have a value per theme
-  for (const tokens of [carbonThemes.tagTokens, carbonThemes.buttonTokens]) {
+  // The tokens of components (tags, buttons, notifications, ...) have a value per theme
+  const componentTokens = [carbonThemes.tagTokens, carbonThemes.buttonTokens, carbonThemes.notificationTokens,
+    carbonThemes.contentSwitcherTokens, carbonThemes.statusTokens];
+  for (const tokens of componentTokens) {
     for (const [token, values] of Object.entries(tokens || {})) set(token, values && values[name]);
   }
 }
@@ -1119,7 +1029,14 @@ function setupTheme() {
   const button = document.getElementById("theme");
   const stored = localStorage.getItem("theme");
   if (stored) document.documentElement.dataset.theme = stored;
-  const label = () => { button.textContent = isDark() ? "Light" : "Dark"; };
+  // The button shows the icon of the mode it switches to (CSS picks it by the data-theme-now attribute)
+  const label = () => {
+    const text = isDark() ? "Switch to light mode" : "Switch to dark mode";
+    button.setAttribute("aria-label", text);
+    button.setAttribute("tooltip-text", text);
+    document.documentElement.dataset.themeNow = isDark() ? "dark" : "light";
+  };
+  const changed = () => { label(); applyCarbonTheme(); rethemeCharts(); };
   label();
   applyCarbonTheme();
   import(CARBON_THEMES)
@@ -1129,10 +1046,52 @@ function setupTheme() {
     const theme = isDark() ? "light" : "dark";
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("theme", theme);
-    label();
-    applyCarbonTheme();
+    changed();
   });
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { label(); applyCarbonTheme(); });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", changed);
+}
+
+// ---------- tabs ----------
+
+const TABS = ["decompression", "compression", "prs"];
+
+/** The tab a location hash asks for: a tab's name, or a pull request's card (on the PRs tab) */
+function tabOfHash(hash) {
+  const name = hash.replace(/^#/, "");
+  if (TABS.includes(name)) return name;
+  if (name.startsWith("pr-") || ["summary", "pr-details", "stack"].includes(name)) return "prs";
+  return null;
+}
+
+/** Shows a tab: the content switcher shows its panel; the filters belong to the two benchmark tabs */
+function showTab(name) {
+  const tabs = document.getElementById("tabs");
+  if (tabs.value !== name) tabs.value = name;
+  for (const tab of TABS) document.getElementById(`panel-${tab}`).hidden = tab !== name;
+  document.getElementById("filters-bar").hidden = name === "prs";
+}
+
+function setupTabs() {
+  const tabs = document.getElementById("tabs");
+  const fromHash = () => {
+    const hash = location.hash;
+    const tab = tabOfHash(hash);
+    if (!tab) return;
+    showTab(tab);
+    // A card or section of the tab: scroll to it once its panel is shown
+    if (hash.length > 1 && !TABS.includes(hash.slice(1))) {
+      requestAnimationFrame(() => document.getElementById(hash.slice(1))?.scrollIntoView());
+    }
+  };
+  tabs.addEventListener("cds-content-switcher-selected", (event) => {
+    const name = event.detail.item.value;
+    showTab(name);
+    // Remembered in the URL without scrolling to anything
+    history.replaceState(null, "", `#${name}`);
+  });
+  window.addEventListener("hashchange", fromHash);
+  if (tabOfHash(location.hash)) fromHash();
+  else showTab("decompression");
 }
 
 /** The repository and branch in the instructions to run the suite, from the data of the site */
@@ -1148,28 +1107,17 @@ function fillRepo() {
   }
 }
 
-/** Draws the charts again when their width changes, so their text keeps its size */
-function redrawOnResize() {
-  const widths = () => [...document.querySelectorAll("figure.chart")].map((f) => Math.floor(f.clientWidth)).join();
-  let drawn = widths();
-  let timer = null;
-  window.addEventListener("resize", () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      if (widths() === drawn) return;
-      hideTooltip();
-      renderLatest();
-      renderStackCharts();
-      drawn = widths();
-    }, 150);
-  });
-}
-
 async function main() {
   setupTheme();
-  const [response] = await Promise.all([fetch("data.json"), ...CARBON_ELEMENTS.map((name) => customElements.whenDefined(name))]);
+  const [response, charts] = await Promise.all([
+    fetch("data.json"),
+    import(CARBON_CHARTS),
+    ...CARBON_ELEMENTS.map((name) => customElements.whenDefined(name)),
+  ]);
+  Charts = charts;
   data = await response.json();
   fillRepo();
+  setupTabs();
   const machines = Object.keys(data.machines);
   if (machines.length === 0) {
     document.getElementById("subtitle").textContent = "No benchmark results yet.";
@@ -1227,7 +1175,8 @@ async function main() {
   if (stackOf().some((r) => r && r.counters)) state.metric = "instructions_per_byte";
   setSelectValue(metricSelect, state.metric);
   render();
-  redrawOnResize();
+  // A link to a pull request's card: its card exists now
+  if (location.hash.startsWith("#pr-")) document.getElementById(location.hash.slice(1))?.scrollIntoView();
 }
 
 main();
