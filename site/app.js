@@ -683,6 +683,11 @@ const DELTA_CASES = [
   { label: "decoding zstd -3", filter: { implementation: "ruzstd", operation: "decompress", frame: "zstd-3" } },
 ];
 
+/** An arrow in the direction of a change; its color says whether the change is good */
+function arrow(change) {
+  return change > 0 ? "▲ " : "▼ ";
+}
+
 /** How each case changed at commit `i` against the last measured commit before it:
  * {label, isNew} or {label, speed, size} as ratios after / before (null where not measured) */
 function commitChanges(i, input) {
@@ -726,7 +731,7 @@ function deltaLabels(changes) {
       if (Math.abs(change) >= 3) {
         box.append(el("span", { class: `delta ${better ? "good" : "bad"}` }, [
           document.createTextNode(`${c.label} ${METRICS[metric].short} `),
-          el("strong", { text: `${better ? "▲ " : "▼ "}${pct(change)}` }),
+          el("strong", { text: `${arrow(change)}${pct(change)}` }),
         ]));
       }
     }
@@ -735,7 +740,7 @@ function deltaLabels(changes) {
       if (Math.abs(change) >= 0.05) {
         box.append(el("span", { class: `delta ${change < 0 ? "good" : "bad"}` }, [
           document.createTextNode(`${c.label} size `),
-          el("strong", { text: `${change < 0 ? "▲ " : "▼ "}${pct(change)}` }),
+          el("strong", { text: `${arrow(change)}${pct(change)}` }),
         ]));
       }
     }
@@ -829,14 +834,14 @@ function prHeadline(pr, input) {
   const size = largest("size", 0.0005);
   const sizeHeadline = (c) => {
     const change = 100 * (c.size - 1);
-    return { value: `${change < 0 ? "▲ " : "▼ "}${pct(change)}`, label: `${c.label} size`, good: change < 0 };
+    return { value: `${arrow(change)}${pct(change)}`, label: `${c.label} size`, good: change < 0 };
   };
   if (speed) {
     const change = 100 * (speed.speed - 1);
     const good = METRICS[metric].higherIsBetter ? change > 0 : change < 0;
     const sizeNote = size ? `${sizeHeadline(size).label} ${sizeHeadline(size).value}` : null;
     return {
-      main: { value: `${good ? "▲ " : "▼ "}${pct(change)}`, label: `${speed.label}, ${METRICS[metric].short}`, good },
+      main: { value: `${arrow(change)}${pct(change)}`, label: `${speed.label}, ${METRICS[metric].short}`, good },
       more: added.length ? `new: ${added.join(", ")}` : sizeNote,
       measured,
     };
