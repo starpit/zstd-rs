@@ -669,6 +669,19 @@ impl HuffmanTable {
     /// into a table, and use that table to decode the actual compressed data.
     ///
     /// This function populates the rest of the table from the series of weights.
+    /// The weight of every symbol of the table, including the last one (which a table description
+    /// leaves out), or `None` without a table. For building the same table for the encoder.
+    pub(crate) fn all_weights(&self) -> Option<Vec<usize>> {
+        let sum: u32 = self.weights.iter().map(|&w| (1u32 << w) >> 1).sum();
+        if sum == 0 || self.decode.is_empty() {
+            return None;
+        }
+        let left_over = (1 << highest_bit_set(sum)) - sum;
+        let mut weights: Vec<usize> = self.weights.iter().map(|&w| usize::from(w)).collect();
+        weights.push(highest_bit_set(left_over) as usize);
+        Some(weights)
+    }
+
     fn build_table_from_weights(&mut self) -> Result<(), HuffmanTableError> {
         use HuffmanTableError as err;
 

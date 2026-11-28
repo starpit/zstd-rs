@@ -1,0 +1,101 @@
+//! Compressing against a dictionary, checked against the reference implementation
+
+use ruzstd::decoding::{Dictionary, FrameDecoder};
+use ruzstd::encoding::{CompressionLevel, EncoderDictionary, FrameCompressor};
+
+/// Many small files that share a lot: the source files of this crate
+fn samples() -> Vec<Vec<u8>> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<Vec<u8>>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(std::fs::read(path).unwrap());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+        &mut out,
+    );
+    out
+}
+
+fn compress(dictionary: Option<&[u8]>, data: &[u8], level: CompressionLevel) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut compressor = FrameCompressor::new(level);
+    if let Some(raw) = dictionary {
+        compressor.set_dictionary(EncoderDictionary::new(raw).unwrap());
+    }
+    compressor.set_source(data);
+    compressor.set_drain(&mut output);
+    compressor.compress();
+    output
+}
+
+fn decode_ruzstd(dictionary: &[u8], frame: &[u8], len: usize) -> Vec<u8> {
+    let mut decoder = FrameDecoder::new();
+    decoder
+        .add_dict(Dictionary::decode_dict(dictionary).unwrap())
+        .unwrap();
+    // decode_all_to_vec decodes into the spare capacity
+    let mut output = Vec::with_capacity(len);
+    decoder.decode_all_to_vec(frame, &mut output).unwrap();
+    output
+}
+
+#[test]
+fn frames_against_a_reference_dictionary_decode_with_both_decoders() {
+    let samples = samples();
+    let dictionary = zstd::dict::from_samples(&samples, 64 * 1024).unwrap();
+    let mut zstd_decoder = zstd::bulk::Decompressor::with_dictionary(&dictionary).unwrap();
+    for level in [
+        CompressionLevel::Fastest,
+        CompressionLevel::Default,
+        CompressionLevel::Better,
+        CompressionLevel::Best,
+    ] {
+        let (mut ours, mut plain) = (0, 0);
+        for sample in &samples {
+            let frame = compress(Some(&dictionary), sample, level);
+            assert_eq!(&decode_ruzstd(&dictionary, &frame, sample.len()), sample);
+            assert_eq!(
+                &zstd_decoder.decompress(&frame, sample.len()).unwrap(),
+                sample
+            );
+            ours += frame.len();
+            plain += compress(None, sample, level).len();
+        }
+        eprintln!("{level:?}: {ours} bytes against the dictionary, {plain} without");
+        assert!(ours < plain);
+    }
+    let mut reference = zstd::bulk::Compressor::with_dictionary(3, &dictionary).unwrap();
+    let theirs: usize = samples
+        .iter()
+        .map(|s| reference.compress(s).unwrap().len())
+        .sum();
+    eprintln!("libzstd level 3 against the dictionary: {theirs} bytes");
+}
+
+#[test]
+fn raw_content_and_empty_dictionaries() {
+    let samples = samples();
+    let content: Vec<u8> = samples[..4].concat();
+    for sample in &samples[4..12] {
+        let frame = compress(Some(&content), sample, CompressionLevel::Default);
+        let mut zstd_decoder = zstd::bulk::Decompressor::with_dictionary(&content).unwrap();
+        assert_eq!(
+            &zstd_decoder.decompress(&frame, sample.len()).unwrap(),
+            sample
+        );
+        // An empty dictionary is no dictionary
+        let frame = compress(Some(&[]), sample, CompressionLevel::Default);
+        assert_eq!(&zstd::decode_all(frame.as_slice()).unwrap(), sample);
+    }
+}

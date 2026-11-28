@@ -205,6 +205,26 @@ impl HashMatcher {
         self.recent_offsets = [1, 4];
     }
 
+    /// Puts `content` before the frame's data, indexed for matches (after [`HashMatcher::reset`]).
+    /// Only the last window of it can be referred to, so only that is kept.
+    pub(crate) fn prime(&mut self, content: &[u8]) {
+        assert_eq!(self.filled, 0, "prime right after reset");
+        let content = &content[content.len().saturating_sub(self.window_size())..];
+        if content.is_empty() {
+            return;
+        }
+        if self.history.len() < content.len() {
+            self.history.resize(content.len(), 0);
+        }
+        self.history[..content.len()].copy_from_slice(content);
+        self.filled = content.len();
+        // Indexed like a block that was compressed before
+        self.block_start = 0;
+        self.block_end = content.len();
+        self.skip_matching();
+        self.block_start = self.block_end;
+    }
+
     /// The block that was last committed
     pub(crate) fn current_block(&self) -> &[u8] {
         &self.history[self.block_start..self.block_end]

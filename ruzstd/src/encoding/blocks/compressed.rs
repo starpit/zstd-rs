@@ -290,6 +290,12 @@ impl StreamTables {
         }
     }
 
+    /// A table later blocks can repeat, like a dictionary's
+    pub(crate) fn set_previous(&mut self, table: FSETable) {
+        self.previous_table = table;
+        self.previous = PreviousTable::Custom;
+    }
+
     /// The block that used `mode` is emitted, so later blocks can repeat its table
     fn commit(&mut self, mode: TableMode) {
         match mode {

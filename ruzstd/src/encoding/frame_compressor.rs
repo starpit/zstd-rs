@@ -8,6 +8,7 @@ use twox_hash::XxHash64;
 #[cfg(feature = "hash")]
 use core::hash::Hasher;
 
+use super::EncoderDictionary;
 use super::{
     block_header::BlockHeader,
     block_splitter::{split_point, SplitLevel, SPLIT_BLOCK_SIZE},
@@ -45,6 +46,7 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     compressed_data: Option<W>,
     compression_level: CompressionLevel,
     state: CompressState<M>,
+    dictionary: Option<EncoderDictionary>,
     #[cfg(feature = "hash")]
     hasher: XxHash64,
 }
@@ -76,6 +78,20 @@ impl<M: Matcher> CompressState<M> {
         self.fse_tables.reset();
         self.offset_hist = INITIAL_OFFSET_HIST;
     }
+
+    /// Starts the frame (after [`CompressState::reset`]) where a decoder with the dictionary
+    /// starts: with its content before the data, its tables as the previous block's and its
+    /// repeat offsets
+    pub(crate) fn load_dictionary(&mut self, dictionary: &EncoderDictionary) {
+        self.matcher.prime(&dictionary.content);
+        self.last_huff_table = dictionary.huffman.clone();
+        if let Some([ll, ml, of]) = &dictionary.fse {
+            self.fse_tables.ll.set_previous(ll.clone());
+            self.fse_tables.ml.set_previous(ml.clone());
+            self.fse_tables.of.set_previous(of.clone());
+        }
+        self.offset_hist = dictionary.offset_hist;
+    }
 }
 
 /// The offset history every frame starts with (RFC 8878 section 3.1.2.5)
@@ -89,6 +105,7 @@ impl<R: Read, W: Write> FrameCompressor<R, W, MatchGeneratorDriver> {
             compressed_data: None,
             compression_level,
             state: CompressState::new(MatchGeneratorDriver::new(1024 * 128)),
+            dictionary: None,
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
         }
@@ -103,6 +120,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             compressed_data: None,
             state: CompressState::new(matcher),
             compression_level,
+            dictionary: None,
             #[cfg(feature = "hash")]
             hasher: XxHash64::with_seed(0),
         }
@@ -113,6 +131,17 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     /// This is the data that is compressed and written into the drain.
     pub fn set_source(&mut self, uncompressed_data: R) -> Option<R> {
         self.uncompressed_data.replace(uncompressed_data)
+    }
+
+    /// Compress the following frames against `dictionary`: decoding them needs the same
+    /// dictionary. Returns the dictionary set before, if any.
+    pub fn set_dictionary(&mut self, dictionary: EncoderDictionary) -> Option<EncoderDictionary> {
+        self.dictionary.replace(dictionary)
+    }
+
+    /// Compress the following frames without a dictionary, returns the one set before
+    pub fn clear_dictionary(&mut self) -> Option<EncoderDictionary> {
+        self.dictionary.take()
     }
 
     /// Before calling [FrameCompressor::compress] you need to set the drain.
@@ -132,6 +161,9 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
     pub fn compress(&mut self) {
         // Clearing buffers to allow re-using of the compressor
         self.state.reset(self.compression_level);
+        if let Some(dictionary) = &self.dictionary {
+            self.state.load_dictionary(dictionary);
+        }
         #[cfg(feature = "hash")]
         {
             self.hasher = XxHash64::with_seed(0);
@@ -145,7 +177,7 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
             frame_content_size: None,
             single_segment: false,
             content_checksum: cfg!(feature = "hash"),
-            dictionary_id: None,
+            dictionary_id: self.dictionary.as_ref().and_then(|d| d.id).map(u64::from),
             window_size: Some(self.state.matcher.window_size()),
         };
         header.serialize(output);

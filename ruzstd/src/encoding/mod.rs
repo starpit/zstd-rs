@@ -3,6 +3,7 @@
 pub(crate) mod block_header;
 mod block_splitter;
 pub(crate) mod blocks;
+mod dictionary;
 pub(crate) mod frame_header;
 mod hash_matcher;
 pub(crate) mod match_generator;
@@ -12,6 +13,7 @@ mod frame_compressor;
 mod levels;
 #[cfg(feature = "std")]
 mod parallel;
+pub use dictionary::EncoderDictionary;
 pub use frame_compressor::FrameCompressor;
 pub use match_generator::MatchGeneratorDriver;
 #[cfg(feature = "std")]
@@ -102,6 +104,10 @@ pub trait Matcher {
     fn start_matching(&mut self, handle_sequence: impl for<'a> FnMut(Sequence<'a>));
     /// Reset this matcher so it can be used for the next new frame
     fn reset(&mut self, level: CompressionLevel);
+    /// Called after [`Matcher::reset`] when the frame is compressed against a dictionary: the
+    /// dictionary's content precedes the frame's data, matches can refer to it. Matchers that
+    /// don't implement it (the default) don't find matches in the dictionary.
+    fn prime(&mut self, _content: &[u8]) {}
     /// The size of the window the decoder will need to execute all sequences produced by this matcher
     ///
     /// May change after a call to reset with a different compression level

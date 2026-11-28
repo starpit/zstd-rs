@@ -45,6 +45,10 @@ impl Matcher for MatchGeneratorDriver {
         self.matcher.reset(strategy);
     }
 
+    fn prime(&mut self, content: &[u8]) {
+        self.matcher.prime(content);
+    }
+
     fn window_size(&self) -> u64 {
         self.matcher.window_size() as u64
     }
