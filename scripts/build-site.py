@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 
 REPO = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
+PLAN = REPO / "pr-plan.json"
+# Commits that only touch these are part of the fork's own pull request entry, without being listed
+FORK_PATHS = ("site/", "bench-data/macos-", "scripts/build-site.py", "scripts/publish-site.sh", "pr-plan.json")
 BENCH = REPO / "bench-data"
 SITE = REPO / "site"
 EMAIL = re.compile(r"\s*<[^<>@\s]+@[^<>\s]+>")
@@ -98,6 +101,41 @@ def add_corpus_total(run, prefix, name):
                           "source": f"all {len(parts)} files of {prefix.rstrip('/')} together"})
 
 
+def plan_for(stack):
+    """The proposed pull requests (pr-plan.json), with the indices of their commits in the stack"""
+    if not PLAN.exists():
+        return None
+    plan = json.loads(PLAN.read_text())
+    index = {c["commit"]: i for i, c in enumerate(stack)}
+    assigned = {}
+    for pr in plan["prs"]:
+        pr["commit_indices"] = []
+        for short in pr.pop("commits"):
+            full = git("rev-parse", short).strip()
+            if full not in index:
+                sys.exit(f"pr-plan.json: {short} ({pr['id']}) is not a commit of the stack")
+            if full in assigned:
+                sys.exit(f"pr-plan.json: {short} is in both {assigned[full]} and {pr['id']}")
+            assigned[full] = pr["id"]
+            pr["commit_indices"].append(index[full])
+    fork = next((pr for pr in plan["prs"] if pr["track"] == "fork"), None)
+    unassigned = []
+    for i, c in enumerate(stack[1:], start=1):
+        if c["commit"] in assigned:
+            continue
+        if fork is not None and all(f.startswith(FORK_PATHS) for f in c["files"]):
+            fork["commit_indices"].append(i)
+        else:
+            unassigned.append(i)
+    if unassigned:
+        print("pr-plan.json doesn't place: " + ", ".join(stack[i]["short"] for i in unassigned), file=sys.stderr)
+        plan["prs"].append({"id": "?", "track": None, "title": "Not in the plan yet", "status": "unassigned",
+                            "summary": "Commits pr-plan.json doesn't place.", "commit_indices": unassigned})
+    for pr in plan["prs"]:
+        pr["commit_indices"].sort()
+    return plan
+
+
 def main():
     base = sys.argv[1] if len(sys.argv) > 1 else "master"
     tip = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
@@ -135,13 +173,8 @@ def main():
             "stack": [stack_runs.get(c["commit"]) for c in stack],
         }
 
-    # Commits at the end that no machine measured (like the ones adding the benchmarks and this
-    # site) are not part of the story
+    # The commit charts end at the last commit any machine measured
     measured = [i for i, c in enumerate(stack) if any(m["stack"][i] for m in machines.values())]
-    keep = measured[-1] + 1 if measured else len(stack)
-    stack = stack[:keep]
-    for m in machines.values():
-        m["stack"] = m["stack"][:keep]
 
     data = {
         # Links commits to GitHub if set, e.g. SITE_REPO_URL=https://github.com/<owner>/zstd-rs
@@ -149,6 +182,8 @@ def main():
         "base": base,
         "tip": git("rev-parse", "--abbrev-ref", tip).strip(),
         "commits": stack,
+        "measured_until": measured[-1] if measured else len(stack) - 1,
+        "plan": plan_for(stack),
         "machines": machines,
     }
     (SITE / "data.json").write_text(json.dumps(data, separators=(",", ":")))

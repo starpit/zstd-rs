@@ -1,0 +1,182 @@
+{
+  "upstream": "KillingSpark/zstd-rs",
+  "about": "How the commits of this branch are meant to go upstream. Within a track the pull requests build on each other in this order. The tracks don't depend on each other: the encoder commits apply to master without the decoder commits, and pass the tests.",
+  "tracks": [
+    {
+      "id": "fixes",
+      "title": "Fixes",
+      "about": "Small and independent of everything else, so they can go first."
+    },
+    {
+      "id": "encoder",
+      "title": "Encoder",
+      "about": "Compression levels Default, Better and Best, and faster Fastest. Nothing upstream overlaps with this."
+    },
+    {
+      "id": "decoder",
+      "title": "Decoder",
+      "upstream_prs": [138],
+      "about": "On hold: upstream #138 (Seldaek) is the first of a series of 17 decoder patches with the same ideas (libzstd-style sequence tables, fused decoding and execution, branchless repeat offsets, libzstd-style Huffman, a flat output buffer), in safe Rust, and the maintainer welcomed its direction. Next: measure that series with this suite, then contribute what it lacks."
+    },
+    {
+      "id": "bench",
+      "title": "Benchmarks",
+      "about": "The suite behind this page, so results can be reproduced and compared upstream."
+    },
+    {
+      "id": "fork",
+      "title": "Only on this fork",
+      "about": "The benchmark data and this site, not meant for upstream."
+    }
+  ],
+  "prs": [
+    {
+      "id": "F1",
+      "track": "fixes",
+      "title": "Decoder: read sequence extra bits with refills in between",
+      "status": "proposed",
+      "summary": "A sequence can need up to 63 extra bits, more than one refill provides; the unrolled loop on master then underflows a shift (a panic with overflow checks, wrong output otherwise). Reads them like libzstd does.",
+      "work": "The test builds a sequence section with encoder API from the encoder track; it needs rewriting against master's encoder.",
+      "commits": ["4f27ff2"]
+    },
+    {
+      "id": "F2",
+      "track": "fixes",
+      "title": "huff0: don't leave a half built decoding table behind after an error",
+      "status": "proposed",
+      "summary": "A failed table build left a partial table that a later treeless literals section could use. Applies to master as is.",
+      "commits": ["810e3f4"]
+    },
+    {
+      "id": "E1",
+      "track": "encoder",
+      "title": "Encoder: repeat offsets, cost based table selection and block state fixes",
+      "status": "proposed",
+      "summary": "Better entropy coding for every level that compresses: length-limited Huffman codes from the symbol counts, the three repeat offset codes, RLE / predefined / previous / new FSE tables chosen by size, FSE normalization like libzstd. Fixes a raw block leaving its Huffman table behind for later blocks, and a panic on single-byte literals.",
+      "commits": ["b04cd61", "fcddef6"]
+    },
+    {
+      "id": "E2",
+      "track": "encoder",
+      "title": "Implement CompressionLevel::Default",
+      "status": "proposed",
+      "summary": "A lazy hash chain matcher modeled on zstd level 3, which was unimplemented.",
+      "depends_on": ["E1"],
+      "commits": ["abc917b"]
+    },
+    {
+      "id": "E3",
+      "track": "encoder",
+      "title": "Fastest: zstd's fast strategy",
+      "status": "proposed",
+      "summary": "Bases Fastest on zstd's fast strategy (a single hash table, skipping ahead in incompressible data), replacing the previous matcher.",
+      "depends_on": ["E2"],
+      "commits": ["dc7dcbe"]
+    },
+    {
+      "id": "E4",
+      "track": "encoder",
+      "title": "Encoder: faster entropy coding, writing and matching",
+      "status": "proposed",
+      "summary": "Constant time FSE state transitions, FSE tables built like FSE_buildCTable and never cloned, code lookups in tables, fewer and unchecked bit writes, four Huffman codes per write, buffers reused, and sequences collected in flat buffers in the matcher.",
+      "depends_on": ["E3"],
+      "commits": ["207a994", "10883a2", "691b6b7", "68ed1fc", "d02f785", "210f18d", "085a23c", "846d393", "ea3a735", "0bf2e45", "8cdc1ef", "d985ed1", "7158bbf"]
+    },
+    {
+      "id": "E5",
+      "track": "encoder",
+      "title": "Multithreaded compression",
+      "status": "proposed",
+      "summary": "compress_to_vec_parallel compresses large inputs in independent jobs on several threads, ending blocks where the statistics of the data change; the checksum is computed alongside. The CLI gets --threads. Additive API.",
+      "depends_on": ["E4"],
+      "commits": ["67a04fd", "87a68bf", "a7f1656", "0dd81e8"]
+    },
+    {
+      "id": "E6",
+      "track": "encoder",
+      "title": "Encoder: read input into the matcher and split blocks like zstd",
+      "status": "proposed",
+      "summary": "The input is read straight into the matcher's window and blocks are split where zstd splits them; the offset history update uses selects.",
+      "depends_on": ["E5"],
+      "commits": ["eecad27", "b05447c"]
+    },
+    {
+      "id": "E7",
+      "track": "encoder",
+      "title": "Implement CompressionLevel::Better and CompressionLevel::Best",
+      "status": "proposed",
+      "summary": "Lazy matching with zstd's row hash match finder for levels 7 and 11, which were unimplemented, plus smaller matcher and Huffman table speedups.",
+      "depends_on": ["E6"],
+      "commits": ["d0bb7dc", "94f90c9", "9628fb9", "c879ad1", "1336bca"]
+    },
+    {
+      "id": "D1",
+      "track": "decoder",
+      "title": "Decoder: execute sequences as they are decoded",
+      "status": "hold",
+      "summary": "Peter Knego's patches (sequences executed while decoding, one Huffman lookup per symbol, chunked copies, inlined refills) and follow-ups. Overlaps #138's fused sequence loop and Huffman decoding.",
+      "commits": ["c6631c7", "c1ac780", "b4ea673", "7d08dcf", "685ca74", "6f3f6f1", "5a986eb", "622c19d", "75fa9cd"]
+    },
+    {
+      "id": "D2",
+      "track": "decoder",
+      "title": "Decoder: FSE and Huffman tables built like libzstd",
+      "status": "hold",
+      "summary": "FSE tables built like FSE_buildDTable (fast spread, identical tables reused, probabilities that don't fill the table rejected) and Huffman tables like HUF_readDTableX1. Overlaps #138's table build patch.",
+      "depends_on": ["D1"],
+      "commits": ["51a9d81", "862c6eb", "f21b0ea", "34be406", "ddd60f4"]
+    },
+    {
+      "id": "D3",
+      "track": "decoder",
+      "title": "Decoder: sequences decoded like libzstd",
+      "status": "hold",
+      "summary": "ZSTD_seqSymbol-style tables with one refill per sequence, the bit reader in registers, branchless repeat offsets and no bounds checks on the unrolled loop's refills. Overlaps most of #138's series.",
+      "depends_on": ["D2"],
+      "commits": ["e165339", "e39c41c", "2688eb5", "3d570dd", "bb02d16", "3d79117", "1e1bd16", "5edc88a"]
+    },
+    {
+      "id": "D4",
+      "track": "decoder",
+      "title": "Decoder: Huffman literals like HUF_decompress4X1 and 4X2",
+      "status": "hold",
+      "summary": "Left aligned stream bits, five symbols per refill, two symbols per lookup where the codes are short (4X2), and libzstd's fast loops. #138's series has a 4X1-style loop; the two-symbol decoding may be new to it.",
+      "depends_on": ["D3"],
+      "commits": ["e22f241", "6b6ba80", "f78f095", "ff3b515"]
+    },
+    {
+      "id": "D5",
+      "track": "decoder",
+      "title": "Decoder: decode straight into the output",
+      "status": "hold",
+      "summary": "decode_all_to_vec appends without zeroing and decodes in place instead of through the ring buffer, sequences are executed into it with overrunning copies, and the blocks of a slice are read without copying. Overlaps #138's flat buffer.",
+      "depends_on": ["D4"],
+      "commits": ["b8484c4", "2be9e5a", "d11ae07", "4f4ee30", "eafb4e7", "fe2fac0", "8a55134"]
+    },
+    {
+      "id": "D6",
+      "track": "decoder",
+      "title": "Decoder: only hash the data of frames with a checksum",
+      "status": "hold",
+      "summary": "Saves the hashing for frames without a checksum. Changes get_calculated_checksum, which then returns None for them.",
+      "depends_on": ["D5"],
+      "commits": ["3ecd0a7"]
+    },
+    {
+      "id": "B1",
+      "track": "bench",
+      "title": "A benchmark suite against libzstd and the latest release",
+      "status": "proposed",
+      "summary": "Starts from Peter Knego's comparison with the zstd crate. cargo bench --bench suite measures every level against libzstd and the latest ruzstd release, and writes JSON per machine; scripts fetch the Silesia corpus and measure a range of commits.",
+      "commits": ["b4e9207", "8487c32", "e8ec264", "5f5a201"]
+    },
+    {
+      "id": "fork",
+      "track": "fork",
+      "title": "Benchmark data and this site",
+      "status": "fork",
+      "summary": "Results from the M5, the site and the script that publishes it, and this plan.",
+      "commits": ["df57419", "a95b44d", "b9f659a", "728cd95", "02bc331", "5d457e0", "4c364ce", "95b2e6a", "e5e4244", "262e2ef", "58fb03e"]
+    }
+  ]
+}
