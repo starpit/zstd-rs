@@ -5,22 +5,23 @@ use super::super::blocks::literals_section::{LiteralsSection, LiteralsSectionTyp
 use super::scratch::HuffmanScratch;
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::DecompressLiteralsError;
-use alloc::vec::Vec;
 
-/// Decode and decompress the provided literals section into `target`, returning the number of bytes read.
+/// Decode and decompress the provided literals section into `target`, which must be exactly
+/// `section.regenerated_size` bytes long, returning the number of bytes read.
 pub fn decode_literals(
     section: &LiteralsSection,
     scratch: &mut HuffmanScratch,
     source: &[u8],
-    target: &mut Vec<u8>,
+    target: &mut [u8],
 ) -> Result<u32, DecompressLiteralsError> {
+    assert_eq!(target.len(), section.regenerated_size as usize);
     match section.ls_type {
         LiteralsSectionType::Raw => {
-            target.extend(&source[0..section.regenerated_size as usize]);
+            target.copy_from_slice(&source[0..section.regenerated_size as usize]);
             Ok(section.regenerated_size)
         }
         LiteralsSectionType::RLE => {
-            target.resize(target.len() + section.regenerated_size as usize, source[0]);
+            target.fill(source[0]);
             Ok(1)
         }
         LiteralsSectionType::Compressed | LiteralsSectionType::Treeless => {
@@ -40,14 +41,13 @@ fn decompress_literals(
     section: &LiteralsSection,
     scratch: &mut HuffmanScratch,
     source: &[u8],
-    target: &mut Vec<u8>,
+    target: &mut [u8],
 ) -> Result<u32, DecompressLiteralsError> {
     use DecompressLiteralsError as err;
 
     let compressed_size = section.compressed_size.ok_or(err::MissingCompressedSize)? as usize;
     let num_streams = section.num_streams.ok_or(err::MissingNumStreams)?;
 
-    target.reserve(section.regenerated_size as usize);
     let source = &source[0..compressed_size];
     let mut bytes_read = 0;
 
@@ -71,10 +71,8 @@ fn decompress_literals(
         return Err(err::UninitializedHuffmanTable);
     }
     let regenerated_size = section.regenerated_size as usize;
-    let start = target.len();
-    target.resize(start + regenerated_size, 0);
     scratch.table.prepare(regenerated_size);
-    let out = &mut target[start..];
+    let out = target;
 
     if num_streams == 4 {
         //build jumptable
@@ -123,13 +121,6 @@ fn decompress_literals(
         scratch.table.decode_stream(&mut br, out);
         check_stream_end(&br, max_num_bits)?;
         bytes_read += source.len() as u32;
-    }
-
-    if target.len() != section.regenerated_size as usize {
-        return Err(DecompressLiteralsError::DecodedLiteralCountMismatch {
-            decoded: target.len(),
-            expected: section.regenerated_size as usize,
-        });
     }
 
     Ok(bytes_read)

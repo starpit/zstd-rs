@@ -213,25 +213,34 @@ impl BlockDecoder {
         let raw_literals = &raw[..upper_limit_for_literals];
         vprintln!("Slice for literals: {}", raw_literals.len());
 
-        workspace.literals_buffer.clear(); //all literals of the previous block must have been used in the sequence execution anyways. just be defensive here
-        let bytes_used_in_literals_section = decode_literals(
-            &section,
-            &mut workspace.huf,
-            raw_literals,
-            &mut workspace.literals_buffer,
-        )?;
-        assert!(
-            section.regenerated_size == workspace.literals_buffer.len() as u32,
-            "Wrong number of literals: {}, Should have been: {}",
-            workspace.literals_buffer.len(),
-            section.regenerated_size
-        );
+        let literals_len = section.regenerated_size as usize;
+        // Raw literals followed by enough of the block for copies that run past their end are
+        // used where they are, without copying them first
+        let raw_in_place = matches!(section.ls_type, LiteralsSectionType::Raw)
+            && raw.len() >= literals_len + WILDCOPY_OVERLENGTH;
+        let bytes_used_in_literals_section = if raw_in_place {
+            literals_len as u32
+        } else {
+            // The buffer only grows, so its bytes are zeroed once. What is after the literals is
+            // read by copies that run past their end and never used.
+            let needed = literals_len + WILDCOPY_OVERLENGTH;
+            if workspace.literals_buffer.len() < needed {
+                workspace.literals_buffer.resize(needed, 0);
+            }
+            decode_literals(
+                &section,
+                &mut workspace.huf,
+                raw_literals,
+                &mut workspace.literals_buffer[..literals_len],
+            )?
+        };
         assert!(bytes_used_in_literals_section == upper_limit_for_literals as u32);
-        let literals_len = workspace.literals_buffer.len();
-        // Room for copying the literals in chunks that run past their end
-        workspace
-            .literals_buffer
-            .resize(literals_len + WILDCOPY_OVERLENGTH, 0);
+        // The literals, followed by at least WILDCOPY_OVERLENGTH readable bytes
+        let literals: &[u8] = if raw_in_place {
+            raw
+        } else {
+            &workspace.literals_buffer
+        };
 
         let raw = &raw[upper_limit_for_literals..];
         vprintln!("Slice for sequences with headers: {}", raw.len());
@@ -257,7 +266,7 @@ impl BlockDecoder {
         if seq_section.num_sequences != 0 {
             if let Some(mut executor) = InPlaceSequenceExecutor::new(
                 &mut workspace.buffer,
-                &workspace.literals_buffer,
+                literals,
                 literals_len,
                 &mut workspace.offset_hist,
                 max_block_decoded_len,
@@ -267,7 +276,7 @@ impl BlockDecoder {
             } else {
                 let mut executor = SequenceExecutor::new(
                     &mut workspace.buffer,
-                    &workspace.literals_buffer[..literals_len],
+                    &literals[..literals_len],
                     &mut workspace.offset_hist,
                     max_block_decoded_len,
                 );
@@ -282,9 +291,7 @@ impl BlockDecoder {
                     },
                 ));
             }
-            workspace
-                .buffer
-                .push(&workspace.literals_buffer[..literals_len]);
+            workspace.buffer.push(&literals[..literals_len]);
         }
 
         Ok(())
