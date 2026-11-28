@@ -49,9 +49,13 @@ impl<'a> SequenceExecutor<'a> {
         Ok(())
     }
 
-    /// Copy the literals of `seq` and then its match to the end of the buffer.
+    /// Copy the literals of `seq` and then its match to the end of the buffer. With
+    /// `NEW_OFFSETS`, most sequences are expected to have a new offset (see [`offset_history`]).
     #[inline(always)]
-    pub fn execute(&mut self, seq: Sequence) -> Result<(), ExecuteSequencesError> {
+    pub fn execute<const NEW_OFFSETS: bool>(
+        &mut self,
+        seq: Sequence,
+    ) -> Result<(), ExecuteSequencesError> {
         self.reserve_output(seq.ll as usize + seq.ml as usize)?;
 
         if seq.ll > 0 {
@@ -68,7 +72,7 @@ impl<'a> SequenceExecutor<'a> {
             self.literals_copy_counter += seq.ll as usize;
         }
 
-        let actual_offset = do_offset_history(seq.of, seq.ll, self.offset_hist);
+        let actual_offset = offset_history::<NEW_OFFSETS>(seq.of, seq.ll, self.offset_hist);
         if actual_offset == 0 {
             return Err(ExecuteSequencesError::ZeroOffset);
         }
@@ -104,11 +108,11 @@ impl
     > for &mut SequenceExecutor<'_>
 {
     #[inline(always)]
-    fn execute(
+    fn execute<const NEW_OFFSETS: bool>(
         &mut self,
         seq: Sequence,
     ) -> Result<(), crate::decoding::errors::DecompressBlockError> {
-        SequenceExecutor::execute(self, seq)
+        SequenceExecutor::execute::<NEW_OFFSETS>(self, seq)
             .map_err(crate::decoding::errors::DecompressBlockError::ExecuteSequencesError)
     }
 }
@@ -176,9 +180,13 @@ impl<'a> InPlaceSequenceExecutor<'a> {
         }
     }
 
-    /// Copy the literals of `seq` and then its match to the end of the output.
+    /// Copy the literals of `seq` and then its match to the end of the output. With
+    /// `NEW_OFFSETS`, most sequences are expected to have a new offset (see [`offset_history`]).
     #[inline(always)]
-    pub fn execute(&mut self, seq: Sequence) -> Result<(), ExecuteSequencesError> {
+    pub fn execute<const NEW_OFFSETS: bool>(
+        &mut self,
+        seq: Sequence,
+    ) -> Result<(), ExecuteSequencesError> {
         let ll = seq.ll as usize;
         let ml = seq.ml as usize;
         // Checked in the same order as SequenceExecutor, to fail with the same errors
@@ -198,7 +206,7 @@ impl<'a> InPlaceSequenceExecutor<'a> {
             self.literals_ptr = self.literals_ptr.add(ll);
         }
 
-        let offset = do_offset_history(seq.of, seq.ll, &mut self.rep) as usize;
+        let offset = offset_history::<NEW_OFFSETS>(seq.of, seq.ll, &mut self.rep) as usize;
         if offset == 0 {
             return Err(ExecuteSequencesError::ZeroOffset);
         }
@@ -286,11 +294,11 @@ impl
     > for &mut InPlaceSequenceExecutor<'_>
 {
     #[inline(always)]
-    fn execute(
+    fn execute<const NEW_OFFSETS: bool>(
         &mut self,
         seq: Sequence,
     ) -> Result<(), crate::decoding::errors::DecompressBlockError> {
-        InPlaceSequenceExecutor::execute(self, seq)
+        InPlaceSequenceExecutor::execute::<NEW_OFFSETS>(self, seq)
             .map_err(crate::decoding::errors::DecompressBlockError::ExecuteSequencesError)
     }
 }
@@ -298,12 +306,38 @@ impl
 /// Update the most recently used offsets to reflect the provided offset value, and return the
 /// "actual" offset needed because offsets are not stored in a raw way, some transformations are needed
 /// before you get a functional number.
+#[cfg(any(test, debug_assertions))]
 #[inline(always)]
 pub(crate) fn do_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
-    // Without branches (on data that is hard to predict, like how often repeat offsets are
-    // used), only selects. A repeat offset is an index into the history, shifted by one
-    // without literals: 1 means the second most recent offset, 2 the third and 3 the most
-    // recent minus one.
+    offset_history::<false>(offset_value, lit_len, scratch)
+}
+
+/// [`do_offset_history`], with `NEW_OFFSETS` for blocks where most sequences have a new offset.
+///
+/// For those (text, for example), like libzstd, a branch for new offsets: it is well predicted
+/// and saves the selects of the repeat offsets, which on x86-64 cost about 20 instructions per
+/// sequence. Where repeat offsets are frequent (in binaries about one sequence in three) the
+/// branch is mispredicted so often that the selects are faster.
+#[inline(always)]
+pub(crate) fn offset_history<const NEW_OFFSETS: bool>(
+    offset_value: u32,
+    lit_len: u32,
+    scratch: &mut [u32; 3],
+) -> u32 {
+    if NEW_OFFSETS && offset_value > 3 {
+        let offset = offset_value - 3;
+        *scratch = [offset, scratch[0], scratch[1]];
+        return offset;
+    }
+    repeat_offset_history(offset_value, lit_len, scratch)
+}
+
+/// [`do_offset_history`] without branches, for repeat offsets and new ones
+#[inline(always)]
+fn repeat_offset_history(offset_value: u32, lit_len: u32, scratch: &mut [u32; 3]) -> u32 {
+    // Without branches (which repeat offset is used is hard to predict), only selects. A repeat
+    // offset is an index into the history, shifted by one without literals: 1 means the second
+    // most recent offset, 2 the third and 3 the most recent minus one.
     let [r0, r1, r2] = *scratch;
     let is_new = offset_value > 3;
     let idx = offset_value.wrapping_sub(1) + u32::from(lit_len == 0);
