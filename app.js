@@ -28,7 +28,11 @@ function seriesColor(slot) {
 }
 
 let data = null;
-const state = { os: "all", machine: null, run: null, input: null, speed: "mb_per_s_median", metric: "mb_per_s_median", frame: "zstd-3" };
+const state = {
+  os: "all", machine: null, run: null, input: null, speed: "mb_per_s_median", metric: "mb_per_s_median", frame: "zstd-3",
+  // "values" or "relative": the run charts as multiples of libzstd, the commit charts of the base commit
+  scale: "values", stackScale: "values",
+};
 
 /** The implementations compared, each with a fixed color slot, in the order of their bars: from
  * the release, to the commit, to libzstd */
@@ -162,15 +166,29 @@ function missingNote(categories, series) {
   }).filter(Boolean);
 }
 
+/** A reference line on the value axis, like libzstd's 1× in the relative charts: {value, label}
+ * and a color slot, or no slot for a neutral gray (where the series are levels, whose colors would
+ * clash with the implementations') */
+function thresholds(reference) {
+  if (!reference) return undefined;
+  const color = reference.slot === undefined ? (isDark() ? "#8d8d8d" : "#6f6f6f") : seriesColor(reference.slot); // gray 50 / gray 60
+  return [{ value: reference.value, label: reference.label, fillColor: color }];
+}
+
+/** Ticks of a value axis: multiples (a reference at 1) with two digits */
+function tickFormatter(reference) {
+  return reference && reference.value === 1 ? (v) => fmt(v, 2) : (v) => fmt(v, Number.isInteger(v) ? 0 : 1);
+}
+
 /** Grouped columns: one group per category, one column per series. `note(category)` gives a line
- * for the tooltip (or null). */
-function barChart(figure, { title, subtitle, categories, categoryName, groupName, series, format, unit, height = "320px", note, empty = "No data for this input yet." }) {
+ * for the tooltip (or null). `reference` draws a line on the value axis (see thresholds). */
+function barChart(figure, { title, subtitle, categories, categoryName, groupName, series, format, unit, reference, height = "320px", note, empty = "No data for this input yet." }) {
   const notes = drawChart(figure, Charts.GroupedBarChart, chartRows(categories, series), {
     title,
     subtitle,
     height,
     axes: {
-      left: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: (v) => fmt(v, Number.isInteger(v) ? 0 : 1) } },
+      left: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: tickFormatter(reference) }, thresholds: thresholds(reference) },
       bottom: { mapsTo: "key", scaleType: Charts.ScaleTypes.LABELS, title: categoryName, domain: categories, truncation: { type: "none" } },
     },
     bars: { maxWidth: 40 },
@@ -185,7 +203,7 @@ function barChart(figure, { title, subtitle, categories, categoryName, groupName
 }
 
 /** Horizontal grouped bars: one group per category (many, with long names) */
-function horizontalBarChart(figure, { title, subtitle, categories, categoryName, groupName, series, format, unit, note, empty = "No data for this run yet." }) {
+function horizontalBarChart(figure, { title, subtitle, categories, categoryName, groupName, series, format, unit, reference, note, empty = "No data for this run yet." }) {
   const notes = drawChart(figure, Charts.GroupedBarChart, chartRows(categories, series), {
     title,
     subtitle,
@@ -193,7 +211,7 @@ function horizontalBarChart(figure, { title, subtitle, categories, categoryName,
     axes: {
       // The first category on top
       left: { mapsTo: "key", scaleType: Charts.ScaleTypes.LABELS, title: categoryName, domain: [...categories].reverse(), truncation: { type: "none" } },
-      bottom: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: (v) => fmt(v, Number.isInteger(v) ? 0 : 1) } },
+      bottom: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: tickFormatter(reference) }, thresholds: thresholds(reference) },
     },
     color: colorScale(series),
     tooltip: {
@@ -206,7 +224,7 @@ function horizontalBarChart(figure, { title, subtitle, categories, categoryName,
 }
 
 /** Lines over the commits of the stack, with gaps where there is no value */
-function lineChart(figure, { title, subtitle, groupName, series, format, unit }) {
+function lineChart(figure, { title, subtitle, groupName, series, format, unit, reference }) {
   // Up to the last commit any machine measured
   const commits = data.commits.slice(0, (data.measured_until ?? data.commits.length - 1) + 1);
   const rows = series.flatMap((s) => commits.map((_, i) => ({ group: s.name, key: i, value: s.values[i] ?? null })));
@@ -217,7 +235,7 @@ function lineChart(figure, { title, subtitle, groupName, series, format, unit })
     height: "360px",
     axes: {
       bottom: { mapsTo: "key", scaleType: Charts.ScaleTypes.LINEAR, title: "commit (0 = base)", domain: [0, commits.length - 1] },
-      left: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: (v) => fmt(v, Number.isInteger(v) ? 0 : 1) } },
+      left: { mapsTo: "value", title: unit, includeZero: true, ticks: { formatter: tickFormatter(reference) }, thresholds: thresholds(reference) },
     },
     points: { radius: 2.5 },
     color: colorScale(series),
@@ -264,6 +282,41 @@ function implementationSeries(r, values, implementations = Object.keys(IMPLEMENT
   return implementations
     .filter((impl) => r && r.results.some((x) => x.implementation === impl))
     .map((impl) => ({ name: IMPLEMENTATIONS[impl].name(r), slot: IMPLEMENTATIONS[impl].slot, values: values(impl) }));
+}
+
+/** The series of a chart of the chosen run: the measured values of each implementation, or (in
+ * relative mode) each one's as a multiple of libzstd's, with libzstd as the line at 1×. `values(impl)`
+ * gives an implementation's values over the categories; `measured` is how the chart shows them
+ * otherwise ({format, unit, subtitle}). */
+function compared(r, values, metric, measured, implementations = Object.keys(IMPLEMENTATIONS)) {
+  const hasZstd = r && r.results.some((x) => x.implementation === "zstd");
+  if (state.scale !== "relative" || !hasZstd) return { series: implementationSeries(r, values, implementations), ...measured };
+  const zstd = values("zstd");
+  const others = implementations.filter((impl) => impl !== "zstd");
+  if (metric === "ratio") {
+    // Sizes differ by percents, which bars of multiples starting at 0 wouldn't show: the difference
+    const larger = (impl) => values(impl).map((v, i) => (v === null || zstd[i] === null ? null : 100 * (v / zstd[i] - 1)));
+    return {
+      series: implementationSeries(r, larger, others),
+      format: (v) => pct(v),
+      unit: "% larger than libzstd's output",
+      subtitle: "how much larger than libzstd's output, lower is better; libzstd is the line at 0",
+      reference: { value: 0, label: "libzstd", slot: IMPLEMENTATIONS.zstd.slot },
+    };
+  }
+  const relative = (impl) => values(impl).map((v, i) => (v === null || zstd[i] === null ? null : speedup(v, zstd[i], metric)));
+  return {
+    series: implementationSeries(r, relative, others),
+    format: (v) => `${fmt(v, 2)}×`,
+    unit: "× libzstd's speed",
+    subtitle: `speed as a multiple of libzstd's (by ${METRICS[metric].label}), higher is better; libzstd is the line at 1×`,
+    reference: { value: 1, label: "libzstd", slot: IMPLEMENTATIONS.zstd.slot },
+  };
+}
+
+function geomean(values) {
+  const v = values.filter((x) => x !== null && x > 0);
+  return v.length ? Math.exp(v.reduce((sum, x) => sum + Math.log(x), 0) / v.length) : null;
 }
 
 function speedUnit(metric) {
@@ -381,46 +434,44 @@ function renderLatest() {
   const speedFormat = (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined);
   barChart(document.getElementById("chart-size"), {
     title: "Compressed size",
-    subtitle: bytes ? `% of ${input} (${fmt(bytes / 1e6, 1)} MB), lower is better` : "lower is better",
     categories: LEVELS,
     categoryName: "level",
     groupName: "implementation",
-    series: implementationSeries(r, perLevel(1, "ratio")),
-    format: (v) => fmt(v, 1),
-    unit: "%",
+    ...compared(r, perLevel(1, "ratio"), "ratio", {
+      subtitle: bytes ? `% of ${input} (${fmt(bytes / 1e6, 1)} MB), lower is better` : "lower is better",
+      format: (v) => fmt(v, 1),
+      unit: "%",
+    }),
   });
   barChart(document.getElementById("chart-speed"), {
     title: "Compression speed, one thread",
-    subtitle: speedUnit(speed),
     categories: LEVELS,
     categoryName: "level",
     groupName: "implementation",
-    series: implementationSeries(r, perLevel(1, speed)),
-    format: speedFormat,
-    unit: METRICS[speed].short,
+    ...compared(r, perLevel(1, speed), speed, { subtitle: speedUnit(speed), format: speedFormat, unit: METRICS[speed].short }),
   });
   // The release has no multithreaded compression
+  const mt = compared(r, perLevel(threads, speed), speed, { subtitle: speedUnit(speed), format: speedFormat, unit: METRICS[speed].short }, ["ruzstd", "zstd"]);
   barChart(document.getElementById("chart-speed-mt"), {
     title: `Compression speed, ${threads ?? "all"} threads`,
-    subtitle: `compress_to_vec_parallel vs libzstd -T; ${speedUnit(speed)}`,
     categories: LEVELS,
     categoryName: "level",
     groupName: "implementation",
-    series: implementationSeries(r, perLevel(threads, speed), ["ruzstd", "zstd"]),
-    format: speedFormat,
-    unit: METRICS[speed].short,
+    ...mt,
+    subtitle: `compress_to_vec_parallel vs libzstd -T; ${mt.subtitle}`,
   });
   const frames = r ? [...new Set(r.results.filter((x) => x.operation === "decompress" && x.input === input).map((x) => x.frame))] : [];
   const decoded = (impl, frame) => metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed);
   barChart(document.getElementById("chart-decode"), {
     title: `Decompression speed, ${input}`,
-    subtitle: `by the frame being decoded; ${speedUnit(speed)}`,
     categories: frames,
     categoryName: "frame being decoded",
     groupName: "implementation",
-    series: implementationSeries(r, (impl) => frames.map((frame) => decoded(impl, frame))),
-    format: speedFormat,
-    unit: METRICS[speed].short,
+    ...compared(r, (impl) => frames.map((frame) => decoded(impl, frame)), speed, {
+      subtitle: `by the frame being decoded; ${speedUnit(speed)}`,
+      format: speedFormat,
+      unit: METRICS[speed].short,
+    }),
     note: (frame) => {
       const vsZstd = speedup(decoded("ruzstd", frame), decoded("zstd", frame), speed);
       const vsRelease = speedup(decoded("ruzstd", frame), decoded("ruzstd-release", frame), speed);
@@ -429,6 +480,98 @@ function renderLatest() {
     },
   });
   renderDecodeInputs();
+  renderHistory();
+}
+
+/** The clean full runs of the chosen machine at commits of the stack, by commit (the newest run
+ * of a commit): [{i, run}], oldest commit first */
+function runsByCommit() {
+  const m = machine();
+  if (!m) return [];
+  const index = new Map(data.commits.map((c, i) => [c.commit, i]));
+  const newest = new Map();
+  for (const r of m.runs) {
+    const i = index.get(r.commit);
+    if (i === undefined || r.dirty || r.profile !== "full") continue;
+    if (!newest.has(i) || r.timestamp > newest.get(i).timestamp) newest.set(i, r);
+  }
+  return [...newest.entries()].sort((a, b) => a[0] - b[0]).map(([i, run]) => ({ i, run }));
+}
+
+/** Lines over the full runs of the machine, at the commits they measured: each series has
+ * {name, slot, values} with a value per run of `runs` */
+function historyChart(figure, { title, subtitle, groupName, runs, series, unit, reference, empty }) {
+  const rows = series.flatMap((s) => runs.flatMap(({ i }, k) => (s.values[k] === null ? [] : [{ group: s.name, key: i, value: s.values[k] }])));
+  const first = runs.length ? runs[0].i : 0;
+  const last = runs.length ? runs[runs.length - 1].i : 1;
+  const notes = drawChart(figure, Charts.LineChart, runs.length >= 2 ? rows : [], {
+    title,
+    subtitle,
+    height: "360px",
+    axes: {
+      bottom: { mapsTo: "key", scaleType: Charts.ScaleTypes.LINEAR, title: "commit of the stack (0 = base)", domain: [Math.max(0, first - 2), last + 2] },
+      left: { mapsTo: "value", title: unit, includeZero: false, ticks: { formatter: (v) => fmt(v, 2) }, thresholds: thresholds(reference) },
+    },
+    points: { radius: 4 },
+    color: colorScale(series),
+    tooltip: {
+      groupLabel: groupName,
+      valueFormatter: (v, label) => (typeof v === "number" && label !== "commit of the stack (0 = base)" ? `${fmt(v, 2)}×` : v),
+      customHTML: (items, html) => {
+        const i = items[0] && items[0].key;
+        const found = runs.find((x) => x.i === i);
+        const c = data.commits[i];
+        if (!c || !found) return html;
+        const date = new Date(found.run.timestamp * 1000).toISOString().slice(0, 10);
+        return `<div class="tooltip-commit"><strong>#${i}</strong> <code>${escapeHtml(c.short)}</code> ${escapeHtml(c.subject)}<br>run of ${date}</div>` + html;
+      },
+    },
+  }, empty);
+  if (runs.length === 1) notes.append(el("p", { text: "Only one full run on this machine so far." }));
+}
+
+/** ruzstd against libzstd in every full run of the machine: the ratios cancel out how fast the
+ * machine was that day */
+function renderHistory() {
+  const runs = runsByCommit();
+  const speed = state.speed;
+  const input = state.input;
+  const libzstd = { value: 1, label: "libzstd", slot: IMPLEMENTATIONS.zstd.slot };
+  const decodeRatio = (r, impl) => {
+    const frames = [...new Set(r.results.filter((x) => x.operation === "decompress" && x.input === input).map((x) => x.frame))];
+    return geomean(frames.map((frame) => {
+      const get = (who) => metricValue(r, find(r, { input, implementation: who, operation: "decompress", frame }), speed);
+      return speedup(get(impl), get("zstd"), speed);
+    }));
+  };
+  historyChart(document.getElementById("chart-decode-history"), {
+    title: "Decompression against libzstd, run by run",
+    subtitle: `${input}, geometric mean over the frames of each run, speed as a multiple of libzstd's in the same run ` +
+      `(by ${METRICS[speed].label}), higher is better`,
+    groupName: "implementation",
+    runs,
+    // Not the release: its code is the same in every run, so its line would only show the machine
+    series: [{ name: "ruzstd at the commit", slot: IMPLEMENTATIONS.ruzstd.slot, values: runs.map(({ run }) => decodeRatio(run, "ruzstd")) }]
+      .filter((s) => s.values.some((v) => v !== null)),
+    unit: "× libzstd's speed",
+    reference: libzstd,
+    empty: "This machine has fewer than two full runs at commits of the stack.",
+  });
+  const compressRatio = (r, level) => speedup(
+    metricValue(r, find(r, { input, implementation: "ruzstd", operation: "compress", level, threads: 1 }), speed),
+    metricValue(r, find(r, { input, implementation: "zstd", operation: "compress", level: ZSTD_LEVEL[level], threads: 1 }), speed),
+    speed);
+  historyChart(document.getElementById("chart-compress-history"), {
+    title: "Compression speed against libzstd, run by run",
+    subtitle: `${input}, one thread, each level as a multiple of libzstd's level in the same run ` +
+      `(by ${METRICS[speed].label}), higher is better; gaps are levels that didn't exist yet`,
+    groupName: "level",
+    runs,
+    series: LEVELS.map((level, k) => ({ name: `${level} vs zstd -${ZSTD_LEVEL[level]}`, slot: k, values: runs.map(({ run }) => compressRatio(run, level)) })),
+    unit: "× libzstd's speed",
+    reference: { value: 1, label: "libzstd" },
+    empty: "This machine has fewer than two full runs at commits of the stack.",
+  });
 }
 
 /** Decoding one kind of frame, on every input of the run */
@@ -443,13 +586,14 @@ function renderDecodeInputs() {
   const labels = inputs.map((input) => (ratio(input) === null ? inputLabel(input) : `${inputLabel(input)} · ${fmt(ratio(input), 2)}×`));
   horizontalBarChart(document.getElementById("chart-decode-inputs"), {
     title: `Decompression speed of ${frame} frames, every input`,
-    subtitle: `${speedUnit(speed)}; after each input's name ruzstd's speed relative to libzstd`,
     categories: labels,
     categoryName: "input · ruzstd's speed relative to libzstd",
     groupName: "implementation",
-    series: implementationSeries(r, (impl) => inputs.map((input) => value(impl, input))),
-    format: (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined),
-    unit: METRICS[speed].short,
+    ...compared(r, (impl) => inputs.map((input) => value(impl, input)), speed, {
+      subtitle: `${speedUnit(speed)}; after each input's name ruzstd's speed relative to libzstd`,
+      format: (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined),
+      unit: METRICS[speed].short,
+    }),
     note: (label) => {
       const input = inputs[labels.indexOf(label)];
       const x = input === undefined ? null : ratio(input);
@@ -552,19 +696,34 @@ function renderStackCharts() {
     (anyCounters ? `; cycles per byte come from the CPU's counters and suffer less, and instructions per byte don't depend on ` +
       `the load at all (but miss effects like cache misses). The changes listed with each commit use the chosen metric and ` +
       `leave out changes below 3%.` : `.`);
-  const format = metric === "ratio" ? (v) => fmt(v, 1) : (v) => fmt(v);
-  const unit = metric === "ratio" ? "%" : info.short;
+  const relative = state.stackScale === "relative";
+  // Relative to the base commit (or a case's first commit): speeds so that higher is better, sizes
+  // as they are (lower is better)
+  const toBase = (values, m) => {
+    if (!relative) return values;
+    const base = values.find((v) => v !== null && v !== undefined);
+    return values.map((v) => (v === null || v === undefined || !base ? null : m === "ratio" ? v / base : speedup(v, base, m)));
+  };
+  const baseLine = relative ? { value: 1, label: "base" } : undefined;
+  // Against the base, or the first commit that has the case (the levels added later)
+  const relativeNote = (m) => (m === "ratio"
+    ? "size as a multiple of the base's (or of the first commit with the level), lower is better"
+    : `relative to the base (or the first commit with the case) by ${METRICS[m].label}, higher is better`);
+  const format = relative ? (v) => `${fmt(v, 2)}×` : metric === "ratio" ? (v) => fmt(v, 1) : (v) => fmt(v);
+  const unit = relative ? (metric === "ratio" ? "× the base's size" : "× the base") : metric === "ratio" ? "%" : info.short;
   lineChart(document.getElementById("chart-stack-compress"), {
     groupName: "level",
     title: `Compression: ${info.label}`,
-    subtitle: `${input}${note}, one thread, ${info.higherIsBetter ? "higher" : "lower"} is better; gaps are levels that didn't exist yet`,
+    subtitle: `${input}${note}, one thread, ${relative ? relativeNote(metric) : `${info.higherIsBetter ? "higher" : "lower"} is better`}; ` +
+      `gaps are levels that didn't exist yet`,
     series: LEVELS.map((level, i) => ({
       name: level,
       slot: i,
-      values: stackSeries((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "compress", level, threads: 1 }), metric)),
+      values: toBase(stackSeries((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "compress", level, threads: 1 }), metric)), metric),
     })),
     format,
     unit,
+    reference: baseLine,
   });
   const decodeMetric = metric === "ratio" ? "mb_per_s_median" : metric;
   const decodeInfo = METRICS[decodeMetric];
@@ -572,14 +731,15 @@ function renderStackCharts() {
   lineChart(document.getElementById("chart-stack-decode"), {
     groupName: "frames",
     title: `Decompression: ${decodeInfo.label}`,
-    subtitle: `${input}${note}, ${decodeInfo.higherIsBetter ? "higher" : "lower"} is better`,
+    subtitle: `${input}${note}, ${relative ? relativeNote(decodeMetric) : `${decodeInfo.higherIsBetter ? "higher" : "lower"} is better`}`,
     series: frames.map(([frame, name], i) => ({
       name,
       slot: i,
-      values: stackSeries((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "decompress", frame }), decodeMetric)),
+      values: toBase(stackSeries((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "decompress", frame }), decodeMetric)), decodeMetric),
     })),
-    format: (v) => fmt(v),
-    unit: decodeInfo.short,
+    format: relative ? (v) => `${fmt(v, 2)}×` : (v) => fmt(v),
+    unit: relative ? "× the base" : decodeInfo.short,
+    reference: baseLine,
   });
 }
 
@@ -1130,6 +1290,8 @@ async function main() {
   const speedSelect = document.getElementById("speed");
   const metricSelect = document.getElementById("metric");
   const frameSelect = document.getElementById("frame");
+  const scaleSelect = document.getElementById("scale");
+  const stackScaleSelect = document.getElementById("stack-scale");
   const oses = [...new Set(machines.map((n) => data.machines[n].machine.os))].sort();
   state.os = fillSelect(osSelect, [["all", `all (${oses.length})`], ...oses], "all");
   const refreshInputs = () => {
@@ -1171,6 +1333,10 @@ async function main() {
   onSelect(speedSelect, (value) => { state.speed = value; renderKpis(); renderLatest(); });
   onSelect(metricSelect, (value) => { state.metric = value; renderStack(); });
   onSelect(frameSelect, (value) => { state.frame = value; renderDecodeInputs(); });
+  setSelectValue(scaleSelect, state.scale);
+  setSelectValue(stackScaleSelect, state.stackScale);
+  onSelect(scaleSelect, (value) => { state.scale = value; renderLatest(); });
+  onSelect(stackScaleSelect, (value) => { state.stackScale = value; renderStackCharts(); });
   // Instruction counts don't depend on other load on the machine, so they make the steadiest default
   if (stackOf().some((r) => r && r.counters)) state.metric = "instructions_per_byte";
   setSelectValue(metricSelect, state.metric);
