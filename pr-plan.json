@@ -173,6 +173,16 @@
       "commits": ["2890402"]
     },
     {
+      "id": "D8",
+      "track": "decoder",
+      "title": "huff0: four-stream loops laid out for x86-64's 16 registers",
+      "status": "hold",
+      "summary": "Like libzstd's fast Huffman loops: per stream only a source pointer, the bits and the output stay live, the safe number of iterations is computed up front instead of checked each time, tables are always 11 bits so the lookup shift is constant, and the two-symbol table is only built for literals sections of at least 16 KiB. On x86-64 stack accesses in the loops drop from 35 to 9 and from 72 to 38 per iteration; on an Apple M5 decoding takes 0-4% fewer cycles.",
+      "work": "Measure on the Xeon.",
+      "depends_on": ["D7"],
+      "commits": ["5d69e68"]
+    },
+    {
       "id": "B1",
       "track": "bench",
       "title": "A benchmark suite against libzstd and the latest release",
