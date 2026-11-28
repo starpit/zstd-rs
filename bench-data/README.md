@@ -76,7 +76,9 @@ Linux, the median instructions and cycles per uncompressed byte from the kernel'
 process on macOS, of the measuring thread on Linux through `perf_event_open`, so multithreaded
 cases get none there). The counters are much less affected by other load on the machine than
 the times are. On Linux they need `kernel.perf_event_paranoid` at 2 or lower (the default on most
-distributions), and some containers block them; the run then records none.
+distributions), and containers have to allow the system call (Docker blocks it by default:
+run with `--security-opt seccomp=unconfined --cap-add PERFMON`); otherwise the run records none
+and says why.
 
 The quick profile, which `scripts/bench-stack.sh` uses, only measures the `decodecorpus` and
 `synthetic-mixed` inputs and skips libzstd and the release.

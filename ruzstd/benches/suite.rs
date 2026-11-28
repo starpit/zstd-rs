@@ -152,7 +152,16 @@ fn counters() -> Option<Counters> {
         // SAFETY: attr is a valid perf_event_attr of the size it gives; pid 0 and cpu -1 count
         // the calling thread on any CPU, without a group (-1) and flags
         let fd = unsafe { syscall(SYS_PERF_EVENT_OPEN, attr.as_ptr(), 0i32, -1i32, -1i32, 0u64) };
-        (fd >= 0).then_some(fd as i32)
+        if fd < 0 {
+            eprintln!(
+                "no instruction and cycle counts: perf_event_open failed ({}); it needs \
+                 kernel.perf_event_paranoid at 2 or lower, and containers must allow it (for \
+                 Docker: --security-opt seccomp=unconfined and --cap-add PERFMON)",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        Some(fd as i32)
     }
     fn value(fd: i32) -> Option<u64> {
         let mut value = 0u64;
