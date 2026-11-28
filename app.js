@@ -5,6 +5,7 @@ const ZSTD_LEVEL = { Fastest: "1", Default: "3", Better: "7", Best: "11" };
 const SERIES = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)"];
 const METRICS = {
   mb_per_s_median: { label: "MB/s (median)", short: "MB/s", higherIsBetter: true },
+  mb_per_s_best: { label: "MB/s (best run)", short: "MB/s", higherIsBetter: true },
   cycles_per_byte: { label: "cycles per byte", short: "cycles/B", higherIsBetter: false },
   instructions_per_byte: { label: "instructions per byte", short: "instructions/B", higherIsBetter: false },
   ratio: { label: "compressed size (% of input)", short: "size", higherIsBetter: false },
@@ -12,7 +13,14 @@ const METRICS = {
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 let data = null;
-const state = { machine: null, input: null, metric: "mb_per_s_median" };
+const state = { os: "all", machine: null, run: null, input: null, speed: "mb_per_s_median", metric: "mb_per_s_median", frame: "zstd-3" };
+
+/** The implementations compared, each with a fixed color */
+const IMPLEMENTATIONS = {
+  ruzstd: { color: SERIES[0], name: (run) => `ruzstd ${run ? run.commit.slice(0, 7) : ""}`.trim() },
+  "ruzstd-release": { color: SERIES[2], name: (run) => `ruzstd ${run && run.release ? run.release : "release"} (crates.io)` },
+  zstd: { color: SERIES[1], name: () => "libzstd" },
+};
 
 // ---------- small helpers ----------
 
@@ -172,6 +180,70 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
     categories.map((category, c) => [category, ...series.map((s) => s.values[c] === null ? "–" : format(s.values[c]))])));
 }
 
+/** Horizontal bars: one row of bars per category, for many categories with long names. `note`
+ * gives a text shown at the right of each row (or null). Values may be null. */
+function barRows(figure, { title, subtitle, categories, series, format, unit, note }) {
+  header(figure, title, subtitle);
+  const all = series.flatMap((s) => s.values).filter((v) => v !== null);
+  if (all.length === 0) {
+    figure.append(el("div", { class: "empty", text: "No data for this run yet." }));
+    return;
+  }
+  figure.append(legend(series, "bar"));
+  const barH = 9, gap = 2, groupGap = 14;
+  const groupH = series.length * (barH + gap) - gap;
+  const W = 1100, left = 170, right = 150, top = 8, bottom = 24;
+  const H = top + categories.length * (groupH + groupGap) - groupGap + bottom;
+  const plotW = W - left - right;
+  const ticks = niceTicks(Math.max(...all) * 1.04);
+  const max = ticks[ticks.length - 1];
+  const x = (v) => left + (v / max) * plotW;
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": title });
+  ticks.forEach((v, i) => {
+    root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: x(v), x2: x(v), y1: top, y2: H - bottom }));
+    root.append(svg("text", { x: x(v), y: H - 6, "text-anchor": "middle" }, tickFormat(v)));
+  });
+  categories.forEach((category, c) => {
+    const groupY = top + c * (groupH + groupGap);
+    root.append(svg("text", { x: left - 10, y: groupY + groupH / 2 + 4, "text-anchor": "end" }, category));
+    const text = note && note(c);
+    if (text) root.append(svg("text", { class: "value-label", x: W - right + 12, y: groupY + groupH / 2 + 4 }, text));
+    series.forEach((s, i) => {
+      const v = s.values[c];
+      const y = groupY + i * (barH + gap);
+      if (v === null) {
+        root.append(svg("text", { x: x(0) + 4, y: y + barH - 1 }, "–"));
+        return;
+      }
+      const w = Math.max(1, x(v) - x(0)), r = Math.min(4, barH / 2, w);
+      const path = `M${x(0)},${y} H${x(0) + w - r} Q${x(0) + w},${y} ${x(0) + w},${y + r} V${y + barH - r} Q${x(0) + w},${y + barH} ${x(0) + w - r},${y + barH} H${x(0)} Z`;
+      const bar = svg("path", { d: path, class: "bar", fill: s.color });
+      root.append(bar);
+      const hit = svg("rect", { class: "hit", x: left, y: y - 1, width: plotW, height: barH + 2, tabindex: 0 });
+      const show = (event) => {
+        bar.classList.add("active");
+        const rect = hit.getBoundingClientRect();
+        const pointer = event.clientX !== undefined ? event : { clientX: rect.left + rect.width / 2, clientY: rect.top };
+        showTooltip(pointer, category, series.map((t) => ({
+          color: t.color, name: t.name, value: t.values[c] === null ? "–" : `${format(t.values[c])} ${unit}`,
+        })));
+      };
+      const hide = () => { bar.classList.remove("active"); hideTooltip(); };
+      hit.addEventListener("pointermove", show);
+      hit.addEventListener("pointerleave", hide);
+      hit.addEventListener("focus", show);
+      hit.addEventListener("blur", hide);
+      root.append(hit);
+    });
+  });
+  figure.append(root);
+  const headers = ["", ...series.map((s) => `${s.name} (${unit})`)];
+  if (note) headers.push("");
+  figure.append(tableView(headers, categories.map((category, c) => [
+    category, ...series.map((s) => s.values[c] === null ? "–" : format(s.values[c])), ...(note ? [note(c) || ""] : []),
+  ])));
+}
+
 /** Lines over the commits of the stack, with a crosshair. Values may be null (gaps). */
 function lineChart(figure, { title, subtitle, series, format, unit }) {
   header(figure, title, subtitle);
@@ -277,6 +349,35 @@ function machine() {
   return data.machines[state.machine];
 }
 
+/** The chosen run of the suite on the chosen machine */
+function run() {
+  const m = machine();
+  return m && state.run !== null ? m.runs[state.run] || null : null;
+}
+
+/** How many times faster `ours` is than `theirs` by the chosen speed metric */
+function speedup(ours, theirs, metric) {
+  if (ours === null || theirs === null || !ours || !theirs) return null;
+  return METRICS[metric].higherIsBetter ? ours / theirs : theirs / ours;
+}
+
+/** One series per implementation that has results in the run for these cases */
+function implementationSeries(r, values, implementations = Object.keys(IMPLEMENTATIONS)) {
+  return implementations
+    .filter((impl) => r && r.results.some((x) => x.implementation === impl))
+    .map((impl) => ({ name: IMPLEMENTATIONS[impl].name(r), color: IMPLEMENTATIONS[impl].color, values: values(impl) }));
+}
+
+function speedUnit(metric) {
+  const info = METRICS[metric];
+  return `${info.label}, ${info.higherIsBetter ? "higher" : "lower"} is better`;
+}
+
+/** Short names for the inputs of a corpus */
+function inputLabel(name) {
+  return name.replace(/^silesia\//, "");
+}
+
 function inputBytes(run, input) {
   const found = run && run.inputs.find((i) => i.name === input);
   return found ? found.bytes : null;
@@ -301,11 +402,12 @@ function metricValue(run, result, metric) {
 function renderSubtitle() {
   const m = machine();
   const info = m ? m.machine : null;
-  const latest = m && m.latest;
+  const r = run();
   const parts = [
     `${data.commits.length - 1} commits of ${data.tip} on top of ${data.base}`,
-    info ? `${info.cpu}, ${info.cores} cores, ${info.os}` : "",
-    latest ? `newest full run ${new Date(latest.timestamp * 1000).toISOString().slice(0, 10)} at ${latest.commit.slice(0, 10)}${latest.dirty ? " (uncommitted changes)" : ""}` : "no full run yet",
+    info ? `${info.cpu}, ${info.cores} cores, ${info.os}/${info.arch}` : "",
+    r ? `${r.profile} run ${new Date(r.timestamp * 1000).toISOString().slice(0, 10)} at ${r.commit.slice(0, 10)}${r.dirty ? " (uncommitted changes)" : ""}` +
+      (r.release ? `, against ruzstd ${r.release} and libzstd` : ", against libzstd") : "no full run yet",
   ];
   document.getElementById("subtitle").textContent = parts.filter(Boolean).join(" · ");
 }
@@ -322,7 +424,7 @@ function renderKpis() {
   const box = document.getElementById("kpis");
   box.replaceChildren();
   const m = machine();
-  const run = m && m.latest;
+  const run = window.run();
   const input = state.input;
   if (run) {
     const ours = find(run, { input, implementation: "ruzstd", operation: "compress", level: "Default", threads: 1 });
@@ -338,6 +440,12 @@ function renderKpis() {
       box.append(tile(`Fastest on ${threads} threads vs zstd -1 -T${threads}`, `${fmt(oursMt.mb_per_s_median / theirsMt.mb_per_s_median, 2)}×`,
         `${fmt(oursMt.mb_per_s_median)} vs ${fmt(theirsMt.mb_per_s_median)} MB/s on ${input}`));
     }
+    const decode = (implementation) => metricValue(run, find(run, { input, implementation, operation: "decompress", frame: "zstd-3" }), state.speed);
+    const vsRelease = speedup(decode("ruzstd"), decode("ruzstd-release"), state.speed);
+    if (vsRelease !== null) {
+      box.append(tile(`Decoding zstd -3 frames vs ruzstd ${run.release}`, `${fmt(vsRelease, 1)}× faster`,
+        `${METRICS[state.speed].short}: ${fmt(decode("ruzstd-release"))} → ${fmt(decode("ruzstd"))} on ${input}`));
+    }
   }
   const stack = m ? m.stack : [];
   const firstLast = (pick) => {
@@ -346,67 +454,126 @@ function renderKpis() {
   };
   const useCycles = stack.some((r) => r && r.counters);
   const metric = useCycles ? "cycles_per_byte" : "mb_per_s_median";
-  const speedup = (pair) => (useCycles ? pair[0] / pair[1] : pair[1] / pair[0]);
+  const stackSpeedup = (pair) => (useCycles ? pair[0] / pair[1] : pair[1] / pair[0]);
   const fastest = firstLast((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "compress", level: "Fastest", threads: 1 }), metric));
   if (fastest) {
-    box.append(tile("Fastest compression since the base", `${fmt(speedup(fastest), 1)}× faster`,
+    box.append(tile("Fastest compression since the base", `${fmt(stackSpeedup(fastest), 1)}× faster`,
       `${useCycles ? "cycles per byte" : "MB/s"}: ${fmt(fastest[0])} → ${fmt(fastest[1])} on ${input}`));
   }
-  const decode = firstLast((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "decompress", frame: "zstd-3" }), metric));
-  if (decode) {
-    box.append(tile("Decoding zstd -3 frames since the base", `${fmt(speedup(decode), 1)}× faster`,
-      `${useCycles ? "cycles per byte" : "MB/s"}: ${fmt(decode[0])} → ${fmt(decode[1])} on ${input}`));
+  const decodeStack = firstLast((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "decompress", frame: "zstd-3" }), metric));
+  if (decodeStack) {
+    box.append(tile("Decoding zstd -3 frames since the base", `${fmt(stackSpeedup(decodeStack), 1)}× faster`,
+      `${useCycles ? "cycles per byte" : "MB/s"}: ${fmt(decodeStack[0])} → ${fmt(decodeStack[1])} on ${input}`));
   }
 }
 
 function renderLatest() {
-  const m = machine();
-  const run = m && m.latest;
+  const r = run();
   const input = state.input;
-  const bytes = inputBytes(run, input);
+  const bytes = inputBytes(r, input);
+  const speed = state.speed;
   const compress = (implementation, level, threads, metric) =>
-    metricValue(run, find(run, { input, implementation, operation: "compress", level, threads }), metric);
-  const two = (values) => [
-    { name: "ruzstd", color: SERIES[0], values: values("ruzstd") },
-    { name: "libzstd", color: SERIES[1], values: values("zstd") },
-  ];
+    metricValue(r, find(r, { input, implementation, operation: "compress", level, threads }), metric);
   const levelOf = (implementation, level) => (implementation === "zstd" ? ZSTD_LEVEL[level] : level);
-  const threads = run ? run.threads : null;
+  const threads = r ? r.threads : null;
+  const perLevel = (threads, metric) => (impl) => LEVELS.map((l) => compress(impl, levelOf(impl, l), threads, metric));
+  const speedFormat = (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined);
   columnChart(document.getElementById("chart-size"), {
     title: "Compressed size",
     subtitle: bytes ? `% of ${input} (${fmt(bytes / 1e6, 1)} MB), lower is better` : "lower is better",
     categories: LEVELS,
-    series: two((impl) => LEVELS.map((l) => compress(impl, levelOf(impl, l), 1, "ratio"))),
+    series: implementationSeries(r, perLevel(1, "ratio")),
     format: (v) => fmt(v, 1),
     unit: "%",
   });
   columnChart(document.getElementById("chart-speed"), {
     title: "Compression speed, one thread",
-    subtitle: "MB of input per second (median), higher is better",
+    subtitle: speedUnit(speed),
     categories: LEVELS,
-    series: two((impl) => LEVELS.map((l) => compress(impl, levelOf(impl, l), 1, "mb_per_s_median"))),
-    format: (v) => fmt(v, 0),
-    unit: "MB/s",
+    series: implementationSeries(r, perLevel(1, speed)),
+    format: speedFormat,
+    unit: METRICS[speed].short,
   });
+  // The release has no multithreaded compression
   columnChart(document.getElementById("chart-speed-mt"), {
     title: `Compression speed, ${threads ?? "all"} threads`,
-    subtitle: "compress_to_vec_parallel vs libzstd -T, higher is better",
+    subtitle: `compress_to_vec_parallel vs libzstd -T; ${speedUnit(speed)}`,
     categories: LEVELS,
-    series: two((impl) => LEVELS.map((l) => compress(impl, levelOf(impl, l), threads, "mb_per_s_median"))),
-    format: (v) => fmt(v, 0),
-    unit: "MB/s",
+    series: implementationSeries(r, perLevel(threads, speed), ["ruzstd", "zstd"]),
+    format: speedFormat,
+    unit: METRICS[speed].short,
   });
-  const frames = run ? [...new Set(run.results.filter((r) => r.operation === "decompress" && r.input === input).map((r) => r.frame))] : [];
+  const frames = r ? [...new Set(r.results.filter((x) => x.operation === "decompress" && x.input === input).map((x) => x.frame))] : [];
   columnChart(document.getElementById("chart-decode"), {
-    title: "Decompression speed",
-    subtitle: "MB of output per second (median) by the frame being decoded, higher is better",
+    title: `Decompression speed, ${input}`,
+    subtitle: `by the frame being decoded; ${speedUnit(speed)}`,
     categories: frames,
-    series: two((impl) => frames.map((frame) =>
-      metricValue(run, find(run, { input, implementation: impl, operation: "decompress", frame }), "mb_per_s_median"))),
-    format: (v) => fmt(v, 0),
-    unit: "MB/s",
+    series: implementationSeries(r, (impl) => frames.map((frame) =>
+      metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed))),
+    format: speedFormat,
+    unit: METRICS[speed].short,
     width: 1100,
   });
+  renderDecodeInputs();
+}
+
+/** Decoding one kind of frame, on every input of the run */
+function renderDecodeInputs() {
+  const r = run();
+  const speed = state.speed;
+  const frame = state.frame;
+  const inputs = r ? r.inputs.map((i) => i.name) : [];
+  const value = (impl, input) => metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed);
+  barRows(document.getElementById("chart-decode-inputs"), {
+    title: `Decompression speed of ${frame} frames, every input`,
+    subtitle: `${speedUnit(speed)}; on the right ruzstd's speed relative to libzstd`,
+    categories: inputs.map(inputLabel),
+    series: implementationSeries(r, (impl) => inputs.map((input) => value(impl, input))),
+    format: (v) => fmt(v, METRICS[speed].short === "MB/s" ? 0 : undefined),
+    unit: METRICS[speed].short,
+    note: (c) => {
+      const ratio = speedup(value("ruzstd", inputs[c]), value("zstd", inputs[c]), speed);
+      return ratio === null ? null : `${fmt(ratio, 2)}× libzstd`;
+    },
+  });
+  renderDecodeHeadline();
+}
+
+/** The headline of the notes on decoding, from the chosen run */
+function renderDecodeHeadline() {
+  const box = document.getElementById("decode-headline");
+  box.replaceChildren();
+  const r = run();
+  if (!r) {
+    box.append(el("p", { text: "No run of the suite on this machine yet." }));
+    return;
+  }
+  const speed = state.speed;
+  const corpus = r.inputs.filter((i) => i.name.startsWith("silesia/")).map((i) => i.name);
+  const inputs = corpus.length ? corpus : r.inputs.map((i) => i.name);
+  const what = corpus.length ? `the ${corpus.length} Silesia files` : `the ${inputs.length} inputs`;
+  const ratios = (theirs) => ["zstd-1", "zstd-3"].flatMap((frame) => inputs.map((input) => {
+    const get = (impl) => metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed);
+    return speedup(get("ruzstd"), get(theirs), speed);
+  })).filter((v) => v !== null);
+  const vsZstd = ratios("zstd");
+  const vsRelease = ratios("ruzstd-release");
+  const sentence = [];
+  if (vsZstd.length) {
+    const good = vsZstd.filter((v) => v >= 0.97).length;
+    sentence.push(el("strong", { text: `Decoding ${what} runs at ${fmt(Math.min(...vsZstd), 2)}–${fmt(Math.max(...vsZstd), 2)}× libzstd's speed` }),
+      document.createTextNode(` (frames of zstd -1 and -3, ${METRICS[speed].label}); ${good} of ${vsZstd.length} at 0.97× or better.`));
+  }
+  if (vsRelease.length) {
+    sentence.push(document.createTextNode(` Against ruzstd ${r.release}: ${fmt(Math.min(...vsRelease), 1)}–${fmt(Math.max(...vsRelease), 1)}× faster.`));
+  }
+  if (!sentence.length) sentence.push(document.createTextNode("This run has no libzstd results to compare with."));
+  box.append(el("p", {}, sentence));
+  box.append(el("p", {
+    class: "chart-subtitle",
+    text: `${r.profile} run at ${r.commit.slice(0, 10)}, ${new Date(r.timestamp * 1000).toISOString().slice(0, 10)}, ` +
+      `${r.machine.cpu}. Wall clock speeds suffer from other load on the machine; cycles and instructions per byte much less.`,
+  }));
 }
 
 function stackSeries(pick) {
@@ -535,12 +702,13 @@ function renderMethod() {
   const box = document.getElementById("method");
   box.replaceChildren();
   const m = machine();
-  const run = m && (m.latest || m.stack.filter(Boolean).pop());
+  const run = window.run() || (m && m.stack.filter(Boolean).pop());
   box.append(el("p", {
     text: "Every number on this page comes from the benchmark suite in ruzstd/benches/suite.rs. Each case runs once to warm up, " +
       "then until it has run for a minimum time and a minimum number of times (full profile: 1 s and 5 runs, quick profile: " +
-      "0.2 s and 3 runs). Speeds are uncompressed bytes per second, the median of the runs. On macOS the suite also reads the " +
-      "process' instruction and cycle counters, which other load on the machine affects much less than the run times.",
+      "0.2 s and 3 runs). Speeds are uncompressed bytes per second, the median (or best) of the runs. On macOS the suite also reads the " +
+      "process' instruction and cycle counters, which other load on the machine affects much less than the run times. " +
+      "Full runs also measure the latest ruzstd release from crates.io (the ruzstd_release dev-dependency) and libzstd (through the zstd crate).",
   }));
   if (run) {
     box.append(el("p", { text: `Machine: ${run.machine.cpu}, ${run.machine.cores} cores, ${run.machine.os}/${run.machine.arch}, ${run.rustc}.` }));
@@ -554,7 +722,7 @@ function renderMethod() {
   }));
   if (m) {
     const links = el("ul");
-    const files = [m.latest, ...m.stack].filter(Boolean).map((r) => r.file);
+    const files = [...m.runs, ...m.stack].filter(Boolean).map((r) => r.file);
     for (const file of [...new Set(files)]) links.append(el("li", {}, [el("a", { href: file, text: file })]));
     box.append(el("details", { class: "table-view" }, [el("summary", { text: "Raw result files" }), links]));
   }
@@ -570,17 +738,29 @@ function render() {
 
 // ---------- setup ----------
 
-function fillSelect(select, values, current) {
-  select.replaceChildren(...values.map((v) => el("option", { value: v, text: v })));
-  if (values.includes(current)) select.value = current;
+/** Fills a select with [value, label] pairs and selects `current` if it is one of them */
+function fillSelect(select, options, current) {
+  const pairs = options.map((o) => (Array.isArray(o) ? o : [o, o]));
+  select.replaceChildren(...pairs.map(([v, label]) => el("option", { value: v, text: label })));
+  if (pairs.some(([v]) => v === current)) select.value = current;
   return select.value;
 }
 
 function inputsOf(m) {
-  const runs = [m.latest, ...m.stack].filter(Boolean);
+  const runs = [run(), ...m.stack].filter(Boolean);
   const names = [];
-  for (const run of runs) for (const input of run.inputs) if (!names.includes(input.name)) names.push(input.name);
+  for (const r of runs) for (const input of r.inputs) if (!names.includes(input.name)) names.push(input.name);
   return names;
+}
+
+function machineLabel(name) {
+  const info = data.machines[name].machine;
+  return `${info.cpu}, ${info.cores} cores (${name})`;
+}
+
+function runLabel(r) {
+  const date = new Date(r.timestamp * 1000).toISOString().slice(0, 10);
+  return `${date} · ${r.commit.slice(0, 7)}${r.dirty ? " (dirty)" : ""} · ${r.profile}`;
 }
 
 function setupTheme() {
@@ -607,19 +787,53 @@ async function main() {
     document.getElementById("subtitle").textContent = "No benchmark results yet.";
     return;
   }
+  const osSelect = document.getElementById("os");
   const machineSelect = document.getElementById("machine");
+  const runSelect = document.getElementById("run");
   const inputSelect = document.getElementById("input");
+  const speedSelect = document.getElementById("speed");
   const metricSelect = document.getElementById("metric");
-  state.machine = fillSelect(machineSelect, machines, machines[0]);
+  const frameSelect = document.getElementById("frame");
+  const oses = [...new Set(machines.map((n) => data.machines[n].machine.os))].sort();
+  state.os = fillSelect(osSelect, [["all", `all (${oses.length})`], ...oses], "all");
   const refreshInputs = () => {
     const names = inputsOf(machine());
     const preferred = ["silesia (all files)", "decodecorpus"].find((n) => names.includes(n)) ?? names[0];
     state.input = fillSelect(inputSelect, names, state.input ?? preferred);
+    const r = run();
+    const frames = r ? [...new Set(r.results.filter((x) => x.operation === "decompress").map((x) => x.frame))] : [];
+    state.frame = fillSelect(frameSelect, frames, state.frame);
   };
-  refreshInputs();
-  machineSelect.addEventListener("change", () => { state.machine = machineSelect.value; refreshInputs(); render(); });
+  const refreshRuns = () => {
+    const m = machine();
+    state.run = m.runs.length ? Number(fillSelect(runSelect, m.runs.map((r, i) => [String(i), runLabel(r)]), String(m.default_run))) : null;
+    runSelect.disabled = !m.runs.length;
+    // Counters only exist on some OSes; without them speed is measured in MB/s
+    const r = run();
+    const counterMetric = state.speed === "cycles_per_byte" || state.speed === "instructions_per_byte";
+    if (r && counterMetric && !r.counters) state.speed = "mb_per_s_median";
+    for (const option of speedSelect.options) {
+      option.disabled = !(r && r.counters) && (option.value === "cycles_per_byte" || option.value === "instructions_per_byte");
+    }
+    speedSelect.value = state.speed;
+    refreshInputs();
+  };
+  const refreshMachines = () => {
+    const names = machines.filter((n) => state.os === "all" || data.machines[n].machine.os === state.os);
+    state.machine = fillSelect(machineSelect, names.map((n) => [n, machineLabel(n)]), state.machine ?? names[0]);
+    refreshRuns();
+  };
+  // The best run is the least affected by other load on the machine (the median and even the
+  // cycle counts suffer from it, the cycles through the caches other processes share)
+  state.speed = "mb_per_s_best";
+  refreshMachines();
+  osSelect.addEventListener("change", () => { state.os = osSelect.value; refreshMachines(); render(); });
+  machineSelect.addEventListener("change", () => { state.machine = machineSelect.value; refreshRuns(); render(); });
+  runSelect.addEventListener("change", () => { state.run = Number(runSelect.value); refreshInputs(); render(); });
   inputSelect.addEventListener("change", () => { state.input = inputSelect.value; render(); });
+  speedSelect.addEventListener("change", () => { state.speed = speedSelect.value; renderKpis(); renderLatest(); });
   metricSelect.addEventListener("change", () => { state.metric = metricSelect.value; renderStack(); });
+  frameSelect.addEventListener("change", () => { state.frame = frameSelect.value; renderDecodeInputs(); });
   // Instruction counts don't depend on other load on the machine, so they make the steadiest default
   if (machine().stack.some((r) => r && r.counters)) {
     state.metric = "instructions_per_byte";
