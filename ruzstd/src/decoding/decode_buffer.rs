@@ -8,6 +8,9 @@ use crate::decoding::errors::DecodeBufferError;
 
 pub struct DecodeBuffer {
     buffer: Storage,
+    /// The ring buffer while decoding in place (see [`DecodeBuffer::start_in_place`]), kept for
+    /// the next frame that needs it instead of allocating it again
+    parked: RingBuffer,
     pub dict_content: Vec<u8>,
 
     pub window_size: usize,
@@ -38,6 +41,7 @@ impl DecodeBuffer {
     pub fn new(window_size: usize) -> DecodeBuffer {
         DecodeBuffer {
             buffer: Storage::Ring(RingBuffer::new()),
+            parked: RingBuffer::new(),
             dict_content: Vec::new(),
             window_size,
             total_output_counter: 0,
@@ -48,12 +52,12 @@ impl DecodeBuffer {
         }
     }
 
+    /// Starts a frame with the given window size. The ring buffer is only made large enough for
+    /// the window when it is used (see [`DecodeBuffer::reserve_window`]), frames decoded in place
+    /// don't need it.
     pub fn reset(&mut self, window_size: usize) {
         self.window_size = window_size;
         self.buffer.clear();
-        if let Storage::Ring(ring) = &mut self.buffer {
-            ring.reserve(self.window_size);
-        }
         self.dict_content.clear();
         self.total_output_counter = 0;
         #[cfg(feature = "hash")]
@@ -64,6 +68,14 @@ impl DecodeBuffer {
 
     pub fn len(&self) -> usize {
         self.buffer.len()
+    }
+
+    /// Makes the ring buffer large enough for the window, if it is in use, so it doesn't grow
+    /// bit by bit while decoding
+    pub fn reserve_window(&mut self) {
+        if let Storage::Ring(ring) = &mut self.buffer {
+            ring.reserve(self.window_size);
+        }
     }
 
     pub fn extend_and_fill(&mut self, fill_with: u8, fill_length: usize) {
@@ -352,10 +364,16 @@ impl DecodeBuffer {
     pub fn start_in_place(&mut self, output: Vec<u8>) {
         debug_assert_eq!(self.buffer.len(), 0);
         let start = output.len();
-        self.buffer = Storage::Linear(LinearBuffer {
-            data: output,
-            window_start: start,
-        });
+        let previous = core::mem::replace(
+            &mut self.buffer,
+            Storage::Linear(LinearBuffer {
+                data: output,
+                window_start: start,
+            }),
+        );
+        if let Storage::Ring(ring) = previous {
+            self.parked = ring;
+        }
     }
 
     /// While decoding in place: marks up to `max` bytes as drained, unless `all` is set keeping
@@ -422,7 +440,8 @@ impl DecodeBuffer {
     /// Ends [`DecodeBuffer::start_in_place`] and returns the output, which ends with the data
     /// that was drained. Data that was not drained is dropped.
     pub fn finish_in_place(&mut self) -> Vec<u8> {
-        match core::mem::replace(&mut self.buffer, Storage::Ring(RingBuffer::new())) {
+        let ring = core::mem::replace(&mut self.parked, RingBuffer::new());
+        match core::mem::replace(&mut self.buffer, Storage::Ring(ring)) {
             Storage::Linear(mut linear) => {
                 linear.data.truncate(linear.window_start);
                 linear.data

@@ -341,6 +341,7 @@ impl FrameDecoder {
     ) -> Result<bool, FrameDecoderError> {
         use FrameDecoderError as err;
         let state = self.state.as_mut().ok_or(err::NotYetInitialized)?;
+        state.decoder_scratch.buffer.reserve_window();
 
         let mut block_dec = decoding::block_decoder::new();
 
