@@ -11,6 +11,7 @@ use crate::decoding::errors::FSEDecoderError;
 use crate::fse::{FSEDecoder, FSETable};
 #[cfg(test)]
 use alloc::vec::Vec;
+use core::convert::TryInto;
 
 /// Receives the sequences [`decode_sequences`] decodes.
 ///
@@ -222,6 +223,16 @@ pub struct SeqEntry {
 pub const SEQ_TABLE_SIZE: usize = 1 << LL_MAX_LOG;
 pub type SeqTable = [SeqEntry; SEQ_TABLE_SIZE];
 
+/// The tables of literal lengths, match lengths and offsets, one after the other
+pub type SeqTables = [SeqEntry; 3 * SEQ_TABLE_SIZE];
+
+/// The three tables of `tables`
+fn split_seq_tables(tables: &SeqTables) -> [&SeqTable; 3] {
+    let (ll, rest) = tables.split_at(SEQ_TABLE_SIZE);
+    let (ml, of) = rest.split_at(SEQ_TABLE_SIZE);
+    [ll, ml, of].map(|table| table.try_into().unwrap())
+}
+
 /// Fills `table` from the FSE table `fse`, `value` gives the base value and number of extra bits of
 /// a code
 fn build_seq_table(fse: &FSETable, table: &mut SeqTable, value: impl Fn(u8) -> (u32, u8)) {
@@ -245,19 +256,25 @@ const MAX_REPEAT_SHARE_FOR_BRANCH: (usize, usize) = (1, 16);
 /// Brings the sequence tables up to date with the FSE tables they are built from
 fn update_seq_tables(scratch: &mut FSEScratch) {
     let [ll, ml, of] = scratch.seq_tables_stale;
+    let (ll_seq, rest) = scratch.seq_tables.split_at_mut(SEQ_TABLE_SIZE);
+    let (ml_seq, of_seq) = rest.split_at_mut(SEQ_TABLE_SIZE);
     if ll {
         build_seq_table(
             &scratch.literal_lengths,
-            &mut scratch.ll_seq,
+            ll_seq.try_into().unwrap(),
             lookup_ll_code,
         );
     }
     if ml {
-        build_seq_table(&scratch.match_lengths, &mut scratch.ml_seq, lookup_ml_code);
+        build_seq_table(
+            &scratch.match_lengths,
+            ml_seq.try_into().unwrap(),
+            lookup_ml_code,
+        );
     }
     if of {
         // Offset codes above MAX_OFFSET_CODE can't be in the table, see FSETable::new
-        build_seq_table(&scratch.offsets, &mut scratch.of_seq, |code| {
+        build_seq_table(&scratch.offsets, of_seq.try_into().unwrap(), |code| {
             (1u32 << code, code)
         });
         // The table has as many cells for a code as it is likely, codes 0 and 1 are the repeat
@@ -275,7 +292,7 @@ fn update_seq_tables(scratch: &mut FSEScratch) {
 /// # Safety
 ///
 /// With `UNCHECKED`, more bytes than the sequence reads must be left before the window of `br`
-/// ([`BitReaderReversed::byte_idx`]): the refills are unchecked.
+/// ([`BitReaderReversed::window`]): the refills are unchecked.
 #[inline(always)]
 unsafe fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
     br: &mut BitReaderReversed<'_>,
@@ -337,6 +354,87 @@ unsafe fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
     }
 }
 
+/// The 8 bytes at `ip`, of which `consumed` bits are consumed, left aligned with a 1 below them
+/// (like the fast Huffman loops): the position of the 1 says how many bits are consumed.
+#[inline(always)]
+fn marked_bits(ip: *const u8, consumed: u8) -> u64 {
+    // SAFETY: `BitReaderReversed::window` gave a position with 8 bytes of the source
+    let bytes = unsafe { ip.cast::<u64>().read_unaligned() };
+    (u64::from_le(bytes) | 1) << consumed
+}
+
+/// Moves back by the whole bytes consumed and reads the 8 bytes there. After it at least 56 bits
+/// are available.
+///
+/// # Safety
+/// The pointer must stay within the source: there must be at least the whole bytes consumed
+/// before it.
+#[inline(always)]
+unsafe fn refill_marked(ip: &mut *const u8, bits: &mut u64) {
+    let consumed = bits.trailing_zeros();
+    // SAFETY: see the function's contract
+    unsafe {
+        *ip = ip.sub((consumed >> 3) as usize);
+        *bits = (u64::from_le(ip.cast::<u64>().read_unaligned()) | 1) << (consumed & 7);
+    }
+}
+
+/// Takes `n1`, `n2` and `n3` bits (at most 56 together, all available) from the top of `bits`
+#[inline(always)]
+fn take_bits(bits: &mut u64, n1: u8, n2: u8, n3: u8) -> (u64, u64, u64) {
+    let sum = u32::from(n1 + n2 + n3);
+    // The top `sum` bits, also for a sum of 0
+    let all = (*bits >> 1) >> (63 - sum);
+    *bits <<= sum;
+    let mask = |n: u8| (1u64 << n) - 1;
+    (all >> (n2 + n3), (all >> n3) & mask(n2), all & mask(n3))
+}
+
+/// [`next_sequence`] in the fast loop, which reads the source through `ip` and `bits` (see
+/// [`marked_bits`]) and the tables through one pointer.
+///
+/// # Safety
+/// There must be more bytes before `ip` than the sequence reads (at most 89 bits).
+#[inline(always)]
+unsafe fn fast_sequence(
+    ip: &mut *const u8,
+    bits: &mut u64,
+    tables: &SeqTables,
+    states: &mut [usize; 3],
+) -> Sequence {
+    const MASK: usize = SEQ_TABLE_SIZE - 1;
+    // SAFETY: as the caller guarantees, here and for the refills below
+    unsafe { refill_marked(ip, bits) };
+    let ll = tables[states[0] & MASK];
+    let ml = tables[SEQ_TABLE_SIZE + (states[1] & MASK)];
+    let of = tables[2 * SEQ_TABLE_SIZE + (states[2] & MASK)];
+    let extra = of.extra_bits + ml.extra_bits + ll.extra_bits;
+    let (of_add, ml_add, ll_add) = if extra <= 56 {
+        take_bits(bits, of.extra_bits, ml.extra_bits, ll.extra_bits)
+    } else {
+        // At most 31 bits for the offset, then a refill for at most 16 + 16
+        let (of_add, _, _) = take_bits(bits, of.extra_bits, 0, 0);
+        unsafe { refill_marked(ip, bits) };
+        let (_, ml_add, ll_add) = take_bits(bits, 0, ml.extra_bits, ll.extra_bits);
+        (of_add, ml_add, ll_add)
+    };
+    // The states take at most 26 bits, the 56 available after the refill are enough unless the
+    // extra bits took more than 30
+    if extra > 56 - 26 {
+        unsafe { refill_marked(ip, bits) };
+    }
+    let (ll_bits, ml_bits, of_bits) = take_bits(bits, ll.num_bits, ml.num_bits, of.num_bits);
+    states[0] = ll.next_state_base as usize + ll_bits as usize;
+    states[1] = ml.next_state_base as usize + ml_bits as usize;
+    states[2] = of.next_state_base as usize + of_bits as usize;
+    Sequence {
+        ll: ll.base_value + ll_add as u32,
+        ml: ml.base_value + ml_add as u32,
+        // Can't be 0: the extra bits are fewer than the bits of the base value
+        of: of.base_value + of_add as u32,
+    }
+}
+
 #[inline(always)]
 fn decode_sequences_without_rle<E: From<DecodeSequenceError>, const NEW_OFFSETS: bool>(
     section: &SequencesHeader,
@@ -357,25 +455,43 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>, const NEW_OFFSETS:
         }
         states[state] = br.get_bits(table.accuracy_log) as usize;
     }
-    let tables = [&*scratch.ll_seq, &*scratch.ml_seq, &*scratch.of_seq];
+    let tables = split_seq_tables(&scratch.seq_tables);
 
     let mut seq_idx = 0;
-    const UNROLL: u32 = 4;
-
-    // A sequence reads at most 16 + 16 + 31 extra bits and 9 + 9 + 8 bits for the states.
-    // Unchecked refills can't run out of input while four sequences read at most 4 * 89 bits,
-    // 45 bytes.
-    const MAX_BYTES_READ_PER_LOOP: usize = 48;
-
-    if section.num_sequences > UNROLL {
-        while seq_idx < section.num_sequences - UNROLL && br.byte_idx() > MAX_BYTES_READ_PER_LOOP {
-            for _ in 0..UNROLL {
-                // SAFETY: more than the bytes UNROLL sequences read are left
-                let sequence = unsafe { next_sequence::<true, true>(br, tables, &mut states) };
-                execute.execute::<NEW_OFFSETS>(sequence)?;
+    // The fast loop below, while it can: the reader as a pointer into the source and the bits
+    // there, like the fast Huffman loops, and the three tables through one pointer. Fewer values
+    // stay live than with the reader and three tables, so they fit the registers of x86-64.
+    if let Some((index, consumed)) = br.window() {
+        const UNROLL: u32 = 4;
+        let source = br.source();
+        let start = source.as_ptr();
+        let flat = &*scratch.seq_tables;
+        // Derived from the whole source, which the pointer moves back in
+        let mut ip = start.wrapping_add(index);
+        let mut bits = marked_bits(ip, consumed);
+        loop {
+            // A sequence reads at most 16 + 16 + 31 extra bits and 9 + 9 + 8 bits for the
+            // states, UNROLL sequences 356 bits. With fewer than 8 bits consumed at the start, k
+            // runs move the pointer back by at most 1 + 44.5 * k bytes. The last sequence is
+            // left for the loop after this one (it doesn't update the states).
+            let by_bytes = (ip as usize - start as usize).saturating_sub(1) * 2 / 89;
+            let by_sequences =
+                ((section.num_sequences - seq_idx).saturating_sub(1) / UNROLL) as usize;
+            let mut runs = by_bytes.min(by_sequences);
+            if runs == 0 {
+                break;
             }
-            seq_idx += UNROLL;
+            seq_idx += runs as u32 * UNROLL;
+            while runs > 0 {
+                for _ in 0..UNROLL {
+                    // SAFETY: the pointer stays within the source for `runs` runs (see above)
+                    let sequence = unsafe { fast_sequence(&mut ip, &mut bits, flat, &mut states) };
+                    execute.execute::<NEW_OFFSETS>(sequence)?;
+                }
+                runs -= 1;
+            }
         }
+        br.set_window(ip as usize - start as usize, bits.trailing_zeros() as u8);
     }
 
     while seq_idx < section.num_sequences {
