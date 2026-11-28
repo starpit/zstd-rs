@@ -149,9 +149,9 @@
       "track": "decoder",
       "title": "Decoder: decode straight into the output",
       "status": "hold",
-      "summary": "decode_all_to_vec appends without zeroing and decodes in place instead of through the ring buffer, sequences are executed into it with overrunning copies, and the blocks of a slice are read without copying. Overlaps #138's flat buffer.",
+      "summary": "decode_all_to_vec appends without zeroing and decodes in place instead of through the ring buffer, sequences are executed into it with overrunning copies, and the blocks of a slice are read without copying. A reused decoder allocates nothing (a test checks it), the literals buffer isn't zero-filled, and raw literals are used where they are. Overlaps #138's flat buffer.",
       "depends_on": ["D4"],
-      "commits": ["b8484c4", "2be9e5a", "d11ae07", "4f4ee30", "eafb4e7", "fe2fac0", "8a55134"]
+      "commits": ["b8484c4", "2be9e5a", "d11ae07", "4f4ee30", "eafb4e7", "fe2fac0", "8a55134", "84c6549", "f8d3222"]
     },
     {
       "id": "D6",
