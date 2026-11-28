@@ -109,7 +109,14 @@ function tableView(headers, rows) {
   const table = el("table");
   table.append(el("tr", {}, headers.map((h) => el("th", { text: h }))));
   for (const row of rows) table.append(el("tr", {}, row.map((c) => el("td", { text: c }))));
-  return el("details", { class: "table-view" }, [el("summary", { text: "Table" }), table]);
+  return el("details", { class: "table-view" }, [el("summary", { text: "Table" }), el("div", { class: "table-scroll" }, [table])]);
+}
+
+/** The width a chart has in its figure, in CSS pixels: charts are drawn at that width so their
+ * text keeps its size in the narrow columns too */
+function chartWidth(figure, fallback) {
+  const width = Math.floor(figure.clientWidth);
+  return width > 0 ? width : fallback;
 }
 
 function header(figure, title, subtitle) {
@@ -120,7 +127,8 @@ function header(figure, title, subtitle) {
 // ---------- charts ----------
 
 /** Grouped columns: one group per category, one column per series. Values may be null. */
-function columnChart(figure, { title, subtitle, categories, series, format, unit, width = 400 }) {
+function columnChart(figure, { title, subtitle, categories, series, format, unit }) {
+  const width = chartWidth(figure, 400);
   header(figure, title, subtitle);
   const all = series.flatMap((s) => s.values).filter((v) => v !== null);
   if (all.length === 0) {
@@ -128,7 +136,11 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
     return;
   }
   figure.append(legend(series, "bar"));
-  const W = width, H = 250, left = 48, right = 8, top = 22, bottom = 30;
+  // Category names that don't fit under their group go on two lines, broken after a hyphen
+  const groupWidth = (width - 56) / categories.length;
+  const lines = (category) => (category.length * 6.6 > groupWidth - 6 ? category.split(/(?<=-)/) : [category]);
+  const extra = 14 * (Math.max(1, ...categories.map((c) => lines(c).length)) - 1);
+  const W = width, H = 250 + extra, left = 48, right = 8, top = 22, bottom = 30 + extra;
   const plotW = W - left - right, plotH = H - top - bottom;
   const ticks = niceTicks(Math.max(...all) * 1.1);
   const max = ticks[ticks.length - 1];
@@ -142,7 +154,11 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
   const barW = Math.min(width > 600 ? 40 : 30, (groupW - 16) / series.length - 2);
   categories.forEach((category, c) => {
     const groupX = left + c * groupW + (groupW - series.length * (barW + 2) + 2) / 2;
-    root.append(svg("text", { x: left + c * groupW + groupW / 2, y: H - 10, "text-anchor": "middle" }, category));
+    const name = svg("text", { "text-anchor": "middle" });
+    lines(category).forEach((line, n) => {
+      name.append(svg("tspan", { x: left + c * groupW + groupW / 2, y: top + plotH + 20 + 14 * n }, line));
+    });
+    root.append(name);
     series.forEach((s, i) => {
       const v = s.values[c];
       const x = groupX + i * (barW + 2);
@@ -184,6 +200,7 @@ function columnChart(figure, { title, subtitle, categories, series, format, unit
 /** Horizontal bars: one row of bars per category, for many categories with long names. `note`
  * gives a text shown at the right of each row (or null). Values may be null. */
 function barRows(figure, { title, subtitle, categories, series, format, unit, note }) {
+  const width = chartWidth(figure, 1100);
   header(figure, title, subtitle);
   const all = series.flatMap((s) => s.values).filter((v) => v !== null);
   if (all.length === 0) {
@@ -193,7 +210,8 @@ function barRows(figure, { title, subtitle, categories, series, format, unit, no
   figure.append(legend(series, "bar"));
   const barH = 9, gap = 2, groupGap = 14;
   const groupH = series.length * (barH + gap) - gap;
-  const W = 1100, left = 170, right = 150, top = 8, bottom = 24;
+  const narrow = width < 760;
+  const W = width, left = narrow ? 124 : 170, right = narrow ? 96 : 150, top = 8, bottom = 24;
   const H = top + categories.length * (groupH + groupGap) - groupGap + bottom;
   const plotW = W - left - right;
   const ticks = niceTicks(Math.max(...all) * 1.04);
@@ -208,7 +226,7 @@ function barRows(figure, { title, subtitle, categories, series, format, unit, no
     const groupY = top + c * (groupH + groupGap);
     root.append(svg("text", { x: left - 10, y: groupY + groupH / 2 + 4, "text-anchor": "end" }, category));
     const text = note && note(c);
-    if (text) root.append(svg("text", { class: "value-label", x: W - right + 12, y: groupY + groupH / 2 + 4 }, text));
+    if (text) root.append(svg("text", { class: "value-label", x: W - right + (narrow ? 8 : 12), y: groupY + groupH / 2 + 4 }, text));
     series.forEach((s, i) => {
       const v = s.values[c];
       const y = groupY + i * (barH + gap);
@@ -247,6 +265,7 @@ function barRows(figure, { title, subtitle, categories, series, format, unit, no
 
 /** Lines over the commits of the stack, with a crosshair. Values may be null (gaps). */
 function lineChart(figure, { title, subtitle, series, format, unit }) {
+  const width = chartWidth(figure, 1100);
   header(figure, title, subtitle);
   // Up to the last commit any machine measured
   const commits = data.commits.slice(0, (data.measured_until ?? data.commits.length - 1) + 1);
@@ -257,7 +276,7 @@ function lineChart(figure, { title, subtitle, series, format, unit }) {
     return;
   }
   figure.append(legend(series, "line"));
-  const W = 1100, H = 300, left = 56, right = 110, top = 14, bottom = 34;
+  const W = width, H = 300, left = 56, right = 110, top = 14, bottom = 34;
   const plotW = W - left - right, plotH = H - top - bottom;
   const ticks = niceTicks(Math.max(...all) * 1.04);
   const max = ticks[ticks.length - 1];
@@ -268,9 +287,11 @@ function lineChart(figure, { title, subtitle, series, format, unit }) {
     root.append(svg("line", { class: i === 0 ? "axis" : "gridline", x1: left, x2: W - right, y1: y(v), y2: y(v) }));
     root.append(svg("text", { x: left - 6, y: y(v) + 4, "text-anchor": "end" }, tickFormat(v)));
   });
-  const tickEvery = Math.max(1, Math.ceil(commits.length / 16));
+  const tickEvery = Math.max(1, Math.ceil(commits.length / Math.max(2, Math.min(16, Math.floor(plotW / 36)))));
   commits.forEach((_, i) => {
-    if (i % tickEvery === 0 || i === commits.length - 1) {
+    // Every tickEvery-th commit and the last, leaving out a tick too close to the last
+    const last = commits.length - 1;
+    if ((i % tickEvery === 0 && (i === last || x(last) - x(i) >= 28)) || i === last) {
       root.append(svg("text", { x: x(i), y: H - 12, "text-anchor": "middle" }, String(i)));
     }
   });
@@ -416,16 +437,19 @@ function renderSubtitle() {
 }
 
 function tile(label, value, note) {
-  return el("div", { class: "tile" }, [
+  return el("cds-tile", { class: "kpi" }, [
     el("div", { class: "label", text: label }),
     el("div", { class: "value", text: value }),
     el("div", { class: "note", text: note }),
   ]);
 }
 
+/** The headline numbers, at the top of the compression and of the decompression column */
 function renderKpis() {
-  const box = document.getElementById("kpis");
-  box.replaceChildren();
+  const compress = document.getElementById("kpis-compress");
+  const decompress = document.getElementById("kpis-decode");
+  compress.replaceChildren();
+  decompress.replaceChildren();
   const m = machine();
   const run = window.run();
   const input = state.input;
@@ -433,20 +457,20 @@ function renderKpis() {
     const ours = find(run, { input, implementation: "ruzstd", operation: "compress", level: "Default", threads: 1 });
     const theirs = find(run, { input, implementation: "zstd", operation: "compress", level: "3", threads: 1 });
     if (ours && theirs && ours.status === "ok") {
-      box.append(tile("Default output vs zstd -3", pct(100 * (ours.compressed_bytes / theirs.compressed_bytes - 1)),
+      compress.append(tile("Default output vs zstd -3", pct(100 * (ours.compressed_bytes / theirs.compressed_bytes - 1)),
         `${fmt(ours.compressed_bytes / 1e6, 2)} MB vs ${fmt(theirs.compressed_bytes / 1e6, 2)} MB on ${input}`));
     }
     const threads = run.threads;
     const oursMt = find(run, { input, implementation: "ruzstd", operation: "compress", level: "Fastest", threads });
     const theirsMt = find(run, { input, implementation: "zstd", operation: "compress", level: "1", threads });
     if (oursMt && theirsMt && oursMt.status === "ok") {
-      box.append(tile(`Fastest on ${threads} threads vs zstd -1 -T${threads}`, `${fmt(oursMt.mb_per_s_median / theirsMt.mb_per_s_median, 2)}×`,
+      compress.append(tile(`Fastest on ${threads} threads vs zstd -1 -T${threads}`, `${fmt(oursMt.mb_per_s_median / theirsMt.mb_per_s_median, 2)}×`,
         `${fmt(oursMt.mb_per_s_median)} vs ${fmt(theirsMt.mb_per_s_median)} MB/s on ${input}`));
     }
     const decode = (implementation) => metricValue(run, find(run, { input, implementation, operation: "decompress", frame: "zstd-3" }), state.speed);
     const vsRelease = speedup(decode("ruzstd"), decode("ruzstd-release"), state.speed);
     if (vsRelease !== null) {
-      box.append(tile(`Decoding zstd -3 frames vs ruzstd ${run.release}`, `${fmt(vsRelease, 1)}× faster`,
+      decompress.append(tile(`Decoding zstd -3 frames vs ruzstd ${run.release}`, `${fmt(vsRelease, 1)}× faster`,
         `${METRICS[state.speed].short}: ${fmt(decode("ruzstd-release"))} → ${fmt(decode("ruzstd"))} on ${input}`));
     }
   }
@@ -460,12 +484,12 @@ function renderKpis() {
   const stackSpeedup = (pair) => (useCycles ? pair[0] / pair[1] : pair[1] / pair[0]);
   const fastest = firstLast((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "compress", level: "Fastest", threads: 1 }), metric));
   if (fastest) {
-    box.append(tile("Fastest compression since the base", `${fmt(stackSpeedup(fastest), 1)}× faster`,
+    compress.append(tile("Fastest compression since the base", `${fmt(stackSpeedup(fastest), 1)}× faster`,
       `${useCycles ? "cycles per byte" : "MB/s"}: ${fmt(fastest[0])} → ${fmt(fastest[1])} on ${input}`));
   }
   const decodeStack = firstLast((run) => metricValue(run, find(run, { input, implementation: "ruzstd", operation: "decompress", frame: "zstd-3" }), metric));
   if (decodeStack) {
-    box.append(tile("Decoding zstd -3 frames since the base", `${fmt(stackSpeedup(decodeStack), 1)}× faster`,
+    decompress.append(tile("Decoding zstd -3 frames since the base", `${fmt(stackSpeedup(decodeStack), 1)}× faster`,
       `${useCycles ? "cycles per byte" : "MB/s"}: ${fmt(decodeStack[0])} → ${fmt(decodeStack[1])} on ${input}`));
   }
 }
@@ -515,7 +539,6 @@ function renderLatest() {
       metricValue(r, find(r, { input, implementation: impl, operation: "decompress", frame }), speed))),
     format: speedFormat,
     unit: METRICS[speed].short,
-    width: 1100,
   });
   renderDecodeInputs();
 }
@@ -607,6 +630,12 @@ function stackInput() {
 }
 
 function renderStack() {
+  renderStackCharts();
+  renderPlan();
+}
+
+/** The commit charts and the text above them */
+function renderStackCharts() {
   const input = stackInput();
   const note = input === state.input ? "" : ` (the commit stack was not measured on ${state.input})`;
   const metric = state.metric;
@@ -647,7 +676,6 @@ function renderStack() {
     format: (v) => fmt(v),
     unit: decodeInfo.short,
   });
-  renderPlan();
 }
 
 const DELTA_CASES = [
@@ -771,40 +799,171 @@ function prChanges(pr, input) {
   return { changes: [...total.values()], measured };
 }
 
+/** The Carbon tag color of each status */
+const STATUS_TAG = {
+  proposed: "green",
+  hold: "warm-gray",
+  open: "blue",
+  merged: "purple",
+  fork: "cool-gray",
+  unassigned: "gray",
+};
+
+function statusTag(status) {
+  return el("cds-tag", { size: "sm", type: STATUS_TAG[status] || "gray", text: STATUS[status] || status });
+}
+
+/** The headline of a pull request's measured effect, from the same changes as its card: its largest
+ * change in the commit chart metric (if 3% or more), else the levels it adds, else its largest change
+ * in compressed size. Returns {main: {value, label, good} or null, more: text or null, measured}, or
+ * null if none of its commits were measured */
+function prHeadline(pr, input) {
+  const { changes, measured } = prChanges(pr, input);
+  if (!measured) return null;
+  const metric = state.metric === "ratio" ? null : state.metric;
+  const added = changes.filter((c) => c.isNew).map((c) => c.label.replace(/ compression$/, ""));
+  const largest = (key, threshold) => changes
+    .filter((c) => !c.isNew && c[key] !== null && Math.abs(c[key] - 1) >= threshold)
+    .sort((a, b) => Math.abs(Math.log(b[key])) - Math.abs(Math.log(a[key])))[0];
+  const speed = metric ? largest("speed", 0.03) : null;
+  const size = largest("size", 0.0005);
+  const sizeHeadline = (c) => {
+    const change = 100 * (c.size - 1);
+    return { value: `${change < 0 ? "▲ " : "▼ "}${pct(change)}`, label: `${c.label} size`, good: change < 0 };
+  };
+  if (speed) {
+    const change = 100 * (speed.speed - 1);
+    const good = METRICS[metric].higherIsBetter ? change > 0 : change < 0;
+    const sizeNote = size ? `${sizeHeadline(size).label} ${sizeHeadline(size).value}` : null;
+    return {
+      main: { value: `${good ? "▲ " : "▼ "}${pct(change)}`, label: `${speed.label}, ${METRICS[metric].short}`, good },
+      more: added.length ? `new: ${added.join(", ")}` : sizeNote,
+      measured,
+    };
+  }
+  if (added.length) return { main: { value: "new", label: `${added.join(", ")} compression`, good: true }, more: null, measured };
+  if (size) return { main: sizeHeadline(size), more: null, measured };
+  return { main: null, more: null, measured };
+}
+
+/** A tile of the summary at the top: links to the pull request's card further down */
+function prTile(pr, track, input) {
+  const tile = el("cds-clickable-tile", { class: "pr-tile", href: `#pr-${pr.id}` });
+  tile.append(el("div", { class: "pr-tile-top" }, [el("span", { class: "pr-id", text: pr.id }), statusTag(pr.status)]));
+  // Long paths like CompressionLevel::Default may break after the ::
+  tile.append(el("div", { class: "pr-tile-title", title: pr.title, text: pr.title.replaceAll("::", "::​") }));
+  const headline = prHeadline(pr, input);
+  const effect = el("div", { class: "pr-effect" });
+  if (!headline) {
+    effect.append(el("div", { class: "pr-effect-value", text: "–" }),
+      el("div", { class: "pr-effect-label", text: "not measured commit by commit yet" }));
+  } else if (!headline.main) {
+    effect.append(el("div", { class: "pr-effect-value", text: "±0" }),
+      el("div", { class: "pr-effect-label", text: state.metric === "ratio" ? "no change in size" : "no change of 3% or more" }));
+  } else {
+    effect.append(el("div", { class: `pr-effect-value ${headline.main.good ? "good" : "bad"}`, text: headline.main.value }),
+      el("div", { class: "pr-effect-label", text: headline.main.label }));
+    if (headline.more) effect.append(el("div", { class: "pr-effect-label", text: headline.more }));
+  }
+  tile.append(effect);
+  const n = pr.commit_indices.length;
+  const meta = [track ? track.title : "not in the plan", `${n} commit${n === 1 ? "" : "s"}`];
+  if (headline && headline.measured < n) meta.push(`${headline.measured} measured`);
+  tile.append(el("div", { class: "pr-tile-meta", text: meta.join(" · ") }));
+  return tile;
+}
+
+/** The tracks of the plan with their pull requests, and the pull requests in no track at the end */
+function planTracks(plan) {
+  const known = new Set(plan.tracks.map((t) => t.id));
+  return [...plan.tracks, { id: null, title: "Not in the plan yet", about: "" }]
+    .map((track) => ({ track, prs: plan.prs.filter((pr) => (track.id === null ? !known.has(pr.track) : pr.track === track.id)) }))
+    .filter(({ prs }) => prs.length);
+}
+
+/** The summary of the plan at the top of the page: a tile per pull request, by track. Those only
+ * on this fork get a line instead. */
+function renderSummary(input) {
+  const box = document.getElementById("summary-tiles");
+  const lede = document.getElementById("summary-lede");
+  box.replaceChildren();
+  const plan = data.plan;
+  if (!plan) {
+    lede.replaceChildren(document.createTextNode("No plan for pull requests yet (pr-plan.json); see "),
+      el("a", { href: "#prs", text: "the commits" }), document.createTextNode(" below."));
+    return;
+  }
+  const metric = state.metric === "ratio" ? null : METRICS[state.metric];
+  const upstream = planTracks(plan).filter(({ track }) => track.id !== "fork");
+  const count = upstream.reduce((n, { prs }) => n + prs.length, 0);
+  lede.textContent = `${count} pull requests in ${upstream.length} tracks that don't depend on each other; within a track ` +
+    `each builds on the one before. Each tile shows the largest change its commits made on ${input}, on ` +
+    `${machineLabel(stackMachineName())}, in ${metric ? metric.label : "compressed size"} (the commit chart metric). ` +
+    `Select a tile for its commits and details below.`;
+  // The small tracks first, so they can share a row, and the fork's last; otherwise in the order of the plan
+  const rank = ({ track, prs }) => (track.id === "fork" ? 2 : prs.length > 3 ? 1 : 0);
+  const tracks = planTracks(plan).sort((a, b) => rank(a) - rank(b));
+  for (const { track, prs } of tracks) {
+    if (track.id === "fork") {
+      const note = el("p", { class: "fork-note" }, [document.createTextNode(`${track.title}, not meant to go upstream: `)]);
+      prs.forEach((pr, i) => {
+        if (i) note.append(document.createTextNode(", "));
+        note.append(el("a", { href: `#pr-${pr.id}`, text: pr.title }),
+          document.createTextNode(` (${pr.commit_indices.length} commit${pr.commit_indices.length === 1 ? "" : "s"})`));
+      });
+      box.append(note);
+      continue;
+    }
+    box.append(el("div", { class: "track", style: `--count: ${prs.length}` }, [
+      el("h3", { class: "track-title" }, [
+        document.createTextNode(track.title),
+        el("span", { class: "track-count", text: `${prs.length} pull request${prs.length === 1 ? "" : "s"}` }),
+      ]),
+      el("div", { class: "pr-tiles" }, prs.map((pr) => prTile(pr, track.id === null ? null : track, input))),
+    ]));
+  }
+}
+
 function prCard(pr, input) {
   const commits = pr.commit_indices.map((i) => data.commits[i]);
   const insertions = commits.reduce((n, c) => n + c.insertions, 0);
   const deletions = commits.reduce((n, c) => n + c.deletions, 0);
   const authors = [...new Set(commits.map((c) => c.author))];
   const card = el("li", { class: "pr", id: `pr-${pr.id}` });
+  const tile = el("cds-tile", { class: "pr-card" });
   const head = el("div", { class: "pr-head" }, [
     el("span", { class: "pr-id", text: pr.id }),
     el("span", { class: "pr-title", text: pr.title }),
-    el("span", { class: `pr-status status-${pr.status}`, text: STATUS[pr.status] || pr.status }),
+    statusTag(pr.status),
   ]);
   if (pr.upstream_pr && data.plan.upstream) {
     head.append(el("a", { href: `https://github.com/${data.plan.upstream}/pull/${pr.upstream_pr}`, text: `#${pr.upstream_pr}` }));
   }
-  card.append(head);
+  tile.append(head);
   const meta = [`${commits.length} commit${commits.length === 1 ? "" : "s"}`, `+${insertions} −${deletions}`, authors.join(", ")];
   if (pr.depends_on && pr.depends_on.length) meta.push(`builds on ${pr.depends_on.join(", ")}`);
-  card.append(el("div", { class: "commit-meta", text: meta.join(" · ") }));
-  card.append(el("p", { class: "pr-summary", text: pr.summary }));
-  if (pr.work) card.append(el("p", { class: "pr-work" }, [el("strong", { text: "To do: " }), document.createTextNode(pr.work)]));
+  tile.append(el("div", { class: "commit-meta", text: meta.join(" · ") }));
+  tile.append(el("p", { class: "pr-summary", text: pr.summary }));
+  if (pr.work) tile.append(el("p", { class: "pr-work" }, [el("strong", { text: "To do: " }), document.createTextNode(pr.work)]));
   if (pr.track !== "fork") {
     const { changes, measured } = prChanges(pr, input);
     if (measured) {
       const deltas = deltaLabels(changes);
-      if (deltas.childElementCount) card.append(deltas);
+      if (deltas.childElementCount) tile.append(deltas);
       if (measured < pr.commit_indices.length) {
-        card.append(el("div", { class: "commit-meta", text: `measured on ${measured} of its ${pr.commit_indices.length} commits` }));
+        tile.append(el("div", { class: "commit-meta", text: `measured on ${measured} of its ${pr.commit_indices.length} commits` }));
       }
     } else {
-      card.append(el("div", { class: "commit-meta", text: "not measured commit by commit yet" }));
+      tile.append(el("div", { class: "commit-meta", text: "not measured commit by commit yet" }));
     }
   }
   const list = el("ol", { class: "commits" }, pr.commit_indices.map((i) => commitItem(i, input)));
-  card.append(el("details", { class: "pr-commits" }, [el("summary", { text: `The ${commits.length} commit${commits.length === 1 ? "" : "s"}` }), list]));
+  const item = el("cds-accordion-item", { class: "pr-commits" }, [
+    el("span", { slot: "title", text: `The ${commits.length} commit${commits.length === 1 ? "" : "s"}` }),
+    list,
+  ]);
+  tile.append(el("cds-accordion", { size: "sm" }, [item]));
+  card.append(tile);
   return card;
 }
 
@@ -812,6 +971,7 @@ function renderPlan() {
   const box = document.getElementById("plan");
   box.replaceChildren();
   const input = stackInput();
+  renderSummary(input);
   const plan = data.plan;
   const lede = document.getElementById("plan-lede");
   if (!plan) {
@@ -826,10 +986,7 @@ function renderPlan() {
       (metric ? ` in ${metric.label} (the commit chart metric) and compressed size, leaving out changes below 3%. ` : " in compressed size. ") +
       "A pull request's change multiplies the changes of its commits, each measured against the commit before it on this branch."),
   );
-  const tracks = [...plan.tracks, { id: null, title: "Not in the plan yet", about: "" }];
-  for (const track of tracks) {
-    const prs = plan.prs.filter((pr) => pr.track === track.id);
-    if (!prs.length) continue;
+  for (const { track, prs } of planTracks(plan)) {
     box.append(el("h3", { text: track.title }));
     if (track.about) {
       const about = el("p", { class: "lede", text: `${track.about} ` });
@@ -883,12 +1040,33 @@ function render() {
 
 // ---------- setup ----------
 
-/** Fills a select with [value, label] pairs and selects `current` if it is one of them */
+/** The Carbon web components the page uses; app.js waits for them before it fills them in */
+const CARBON_ELEMENTS = ["cds-select", "cds-select-item", "cds-tile", "cds-clickable-tile", "cds-tag", "cds-accordion", "cds-accordion-item", "cds-button"];
+/** Carbon's color tokens of its four themes, pinned like the components in index.html */
+const CARBON_THEMES = "https://cdn.jsdelivr.net/npm/@carbon/themes@11.86.0/+esm";
+
+/** Selects `value` in a Carbon select: sets its value, and marks the item for when it renders again */
+function setSelectValue(select, value) {
+  for (const item of select.querySelectorAll("cds-select-item")) item.toggleAttribute("selected", item.getAttribute("value") === value);
+  select.value = value;
+}
+
+/** Fills a Carbon select with [value, label] pairs and selects `current` if it is one of them, else
+ * the first one. Returns the selected value. */
 function fillSelect(select, options, current) {
   const pairs = options.map((o) => (Array.isArray(o) ? o : [o, o]));
-  select.replaceChildren(...pairs.map(([v, label]) => el("option", { value: v, text: label })));
-  if (pairs.some(([v]) => v === current)) select.value = current;
-  return select.value;
+  const value = pairs.some(([v]) => v === current) ? current : pairs.length ? pairs[0][0] : "";
+  select.replaceChildren(...pairs.map(([v, label]) => el("cds-select-item", { value: v, text: label })));
+  setSelectValue(select, value);
+  return value;
+}
+
+/** Calls `handler` with the new value whenever the user chooses an item in a Carbon select */
+function onSelect(select, handler) {
+  select.addEventListener("cds-select-selected", (event) => {
+    setSelectValue(select, event.detail.value);
+    handler(event.detail.value);
+  });
 }
 
 function inputsOf(m) {
@@ -908,20 +1086,48 @@ function runLabel(r) {
   return `${date} · ${r.commit.slice(0, 7)}${r.dirty ? " (dirty)" : ""} · ${r.profile}`;
 }
 
+function isDark() {
+  return document.documentElement.dataset.theme === "dark" ||
+    (!document.documentElement.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+}
+
+let carbonThemes = null;
+
+/** Sets Carbon's tokens on the page: g10 in light mode (white tiles on a light gray page, like the
+ * charts were made for), g100 in dark mode */
+function applyCarbonTheme() {
+  const name = isDark() ? "g100" : "g10";
+  document.documentElement.dataset.carbonTheme = name;
+  if (!carbonThemes) return;
+  const style = document.documentElement.style;
+  const set = (token, value) => {
+    if (typeof value === "string" || typeof value === "number") style.setProperty(`--cds-${carbonThemes.formatTokenName(token)}`, String(value));
+  };
+  for (const [token, value] of Object.entries(carbonThemes.themes[name])) set(token, value);
+  // The tokens of components (tags, buttons) have a value per theme
+  for (const tokens of [carbonThemes.tagTokens, carbonThemes.buttonTokens]) {
+    for (const [token, values] of Object.entries(tokens || {})) set(token, values && values[name]);
+  }
+}
+
 function setupTheme() {
   const button = document.getElementById("theme");
   const stored = localStorage.getItem("theme");
   if (stored) document.documentElement.dataset.theme = stored;
-  const dark = () => document.documentElement.dataset.theme === "dark" ||
-    (!document.documentElement.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
-  const label = () => { button.textContent = dark() ? "Light" : "Dark"; };
+  const label = () => { button.textContent = isDark() ? "Light" : "Dark"; };
   label();
+  applyCarbonTheme();
+  import(CARBON_THEMES)
+    .then((module) => { carbonThemes = module; applyCarbonTheme(); })
+    .catch((error) => console.warn("Carbon's theme tokens didn't load; the components keep their defaults", error));
   button.addEventListener("click", () => {
-    const theme = dark() ? "light" : "dark";
+    const theme = isDark() ? "light" : "dark";
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("theme", theme);
     label();
+    applyCarbonTheme();
   });
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { label(); applyCarbonTheme(); });
 }
 
 /** The repository and branch in the instructions to run the suite, from the data of the site */
@@ -937,9 +1143,27 @@ function fillRepo() {
   }
 }
 
+/** Draws the charts again when their width changes, so their text keeps its size */
+function redrawOnResize() {
+  const widths = () => [...document.querySelectorAll("figure.chart")].map((f) => Math.floor(f.clientWidth)).join();
+  let drawn = widths();
+  let timer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (widths() === drawn) return;
+      hideTooltip();
+      renderLatest();
+      renderStackCharts();
+      drawn = widths();
+    }, 150);
+  });
+}
+
 async function main() {
   setupTheme();
-  data = await (await fetch("data.json")).json();
+  const [response] = await Promise.all([fetch("data.json"), ...CARBON_ELEMENTS.map((name) => customElements.whenDefined(name))]);
+  data = await response.json();
   fillRepo();
   const machines = Object.keys(data.machines);
   if (machines.length === 0) {
@@ -971,10 +1195,11 @@ async function main() {
     const r = run();
     const counterMetric = state.speed === "cycles_per_byte" || state.speed === "instructions_per_byte";
     if (r && counterMetric && !r.counters) state.speed = "mb_per_s_median";
-    for (const option of speedSelect.options) {
-      option.disabled = !(r && r.counters) && (option.value === "cycles_per_byte" || option.value === "instructions_per_byte");
+    for (const item of speedSelect.querySelectorAll("cds-select-item")) {
+      const value = item.getAttribute("value");
+      item.toggleAttribute("disabled", !(r && r.counters) && (value === "cycles_per_byte" || value === "instructions_per_byte"));
     }
-    speedSelect.value = state.speed;
+    setSelectValue(speedSelect, state.speed);
     refreshInputs();
   };
   const refreshMachines = () => {
@@ -986,19 +1211,18 @@ async function main() {
   // cycle counts suffer from it, the cycles through the caches other processes share)
   state.speed = "mb_per_s_best";
   refreshMachines();
-  osSelect.addEventListener("change", () => { state.os = osSelect.value; refreshMachines(); render(); });
-  machineSelect.addEventListener("change", () => { state.machine = machineSelect.value; refreshRuns(); render(); });
-  runSelect.addEventListener("change", () => { state.run = Number(runSelect.value); refreshInputs(); render(); });
-  inputSelect.addEventListener("change", () => { state.input = inputSelect.value; render(); });
-  speedSelect.addEventListener("change", () => { state.speed = speedSelect.value; renderKpis(); renderLatest(); });
-  metricSelect.addEventListener("change", () => { state.metric = metricSelect.value; renderStack(); });
-  frameSelect.addEventListener("change", () => { state.frame = frameSelect.value; renderDecodeInputs(); });
+  onSelect(osSelect, (value) => { state.os = value; refreshMachines(); render(); });
+  onSelect(machineSelect, (value) => { state.machine = value; refreshRuns(); render(); });
+  onSelect(runSelect, (value) => { state.run = Number(value); refreshInputs(); render(); });
+  onSelect(inputSelect, (value) => { state.input = value; render(); });
+  onSelect(speedSelect, (value) => { state.speed = value; renderKpis(); renderLatest(); });
+  onSelect(metricSelect, (value) => { state.metric = value; renderStack(); });
+  onSelect(frameSelect, (value) => { state.frame = value; renderDecodeInputs(); });
   // Instruction counts don't depend on other load on the machine, so they make the steadiest default
-  if (stackOf().some((r) => r && r.counters)) {
-    state.metric = "instructions_per_byte";
-    metricSelect.value = state.metric;
-  }
+  if (stackOf().some((r) => r && r.counters)) state.metric = "instructions_per_byte";
+  setSelectValue(metricSelect, state.metric);
   render();
+  redrawOnResize();
 }
 
 main();
