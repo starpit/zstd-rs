@@ -48,7 +48,7 @@ pub fn round_trip(data: &[u8]) {
 
     decoder.init_state(&mut br);
     let mut decoded = Vec::new();
-    while br.bits_remaining() > -(decoder_table.max_num_bits as isize) {
+    while br.bits_remaining() > -(decoder_table.table_bits() as isize) {
         decoded.push(decoder.decode_symbol());
         decoder.next_state(&mut br);
     }
@@ -103,10 +103,7 @@ fn check_table_decoders(
         init(&streams[jump3..]).unwrap(),
     ];
     let mut decoded = alloc::vec![0; data.len()];
-    let (out0, rest) = decoded.split_at_mut(segment_size);
-    let (out1, rest) = rest.split_at_mut(segment_size);
-    let (out2, out3) = rest.split_at_mut(segment_size);
-    decoder_table.decode_4_streams(&mut brs, [out0, out1, out2, out3]);
+    decoder_table.decode_4_streams(&mut brs, &mut decoded);
     assert_eq!(&decoded, data);
     for br in &brs {
         crate::decoding::literals_section_decoder::check_stream_end(br, decoder_table.max_num_bits)

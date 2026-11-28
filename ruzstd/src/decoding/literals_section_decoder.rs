@@ -73,6 +73,7 @@ fn decompress_literals(
     let regenerated_size = section.regenerated_size as usize;
     let start = target.len();
     target.resize(start + regenerated_size, 0);
+    scratch.table.prepare(regenerated_size);
     let out = &mut target[start..];
 
     if num_streams == 4 {
@@ -102,11 +103,6 @@ fn decompress_literals(
                 expected: regenerated_size,
             });
         }
-        let segment_size = regenerated_size.div_ceil(4);
-        debug_assert!(3 * segment_size <= regenerated_size);
-        let (out0, rest) = out.split_at_mut(segment_size);
-        let (out1, rest) = rest.split_at_mut(segment_size);
-        let (out2, out3) = rest.split_at_mut(segment_size);
 
         let mut brs = [
             init_stream(&source[..jump1])?,
@@ -114,9 +110,7 @@ fn decompress_literals(
             init_stream(&source[jump2..jump3])?,
             init_stream(&source[jump3..])?,
         ];
-        scratch
-            .table
-            .decode_4_streams(&mut brs, [out0, out1, out2, out3]);
+        scratch.table.decode_4_streams(&mut brs, out);
         for br in &brs {
             check_stream_end(br, max_num_bits)?;
         }
