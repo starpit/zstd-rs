@@ -1,7 +1,7 @@
 //! Structures that wrap around various decoders to make decoding easier.
 
 use super::decode_buffer::DecodeBuffer;
-use super::sequence_section_decoder::{SeqEntry, SeqTable, SEQ_TABLE_SIZE};
+use super::sequence_section_decoder::{SeqEntry, SeqTables, SEQ_TABLE_SIZE};
 use crate::decoding::dictionary::Dictionary;
 use crate::fse::FSETable;
 use crate::huff0::HuffmanTable;
@@ -95,10 +95,9 @@ pub struct FSEScratch {
     pub ll_rle: Option<u8>,
     pub match_lengths: FSETable,
     pub ml_rle: Option<u8>,
-    /// The tables above, as the sequence decoding loop uses them
-    pub ll_seq: Box<SeqTable>,
-    pub ml_seq: Box<SeqTable>,
-    pub of_seq: Box<SeqTable>,
+    /// The tables above (literal lengths, match lengths, offsets, one after the other), as the
+    /// sequence decoding loop uses them: one allocation, so the loop needs one pointer for all
+    pub seq_tables: Box<SeqTables>,
     /// Which of the sequence tables (literal lengths, match lengths, offsets) need to be built
     /// anew from their FSE table
     pub seq_tables_stale: [bool; 3],
@@ -113,9 +112,7 @@ impl FSEScratch {
             ll_rle: None,
             match_lengths: FSETable::new(MAX_MATCH_LENGTH_CODE),
             ml_rle: None,
-            ll_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
-            ml_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
-            of_seq: Box::new([SeqEntry::default(); SEQ_TABLE_SIZE]),
+            seq_tables: Box::new([SeqEntry::default(); 3 * SEQ_TABLE_SIZE]),
             seq_tables_stale: [true; 3],
         }
     }
