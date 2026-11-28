@@ -188,7 +188,7 @@
       "title": "A benchmark suite against libzstd and the latest release",
       "status": "proposed",
       "summary": "Starts from Peter Knego's comparison with the zstd crate. cargo bench --bench suite measures every level against libzstd and the latest ruzstd release, and writes JSON per machine; scripts fetch the Silesia corpus and measure a range of commits.",
-      "commits": ["b4e9207", "8487c32", "e8ec264", "5f5a201"]
+      "commits": ["b4e9207", "8487c32", "e8ec264", "5f5a201", "8ee2eb3"]
     },
     {
       "id": "fork",
