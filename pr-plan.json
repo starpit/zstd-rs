@@ -110,6 +110,24 @@
       "commits": ["d0bb7dc", "94f90c9", "9628fb9", "c879ad1", "1336bca"]
     },
     {
+      "id": "E8",
+      "track": "encoder",
+      "title": "Encoder: compress against a dictionary",
+      "status": "proposed",
+      "summary": "FrameCompressor::set_dictionary with a dictionary in the reference format (or raw content): the content precedes the data for the matcher, the first block can repeat the dictionary's tables, its repeat offsets and ID go in the frame. Frames decode with libzstd and ruzstd; Default compresses within 1.5% of libzstd level 3 with the same dictionary. Additive API (Matcher::prime has a default).",
+      "depends_on": ["E7"],
+      "commits": ["c236a9e"]
+    },
+    {
+      "id": "E9",
+      "track": "encoder",
+      "title": "Train dictionaries like ZDICT_trainFromBuffer",
+      "status": "proposed",
+      "summary": "dictionary::train and train_from_continuous: FastCover like the reference's default trainer (zstd --train), with the entropy tables of ZDICT_finalizeDictionary. Its dictionaries compress as well as the reference's, with either implementation.",
+      "depends_on": ["E8"],
+      "commits": ["13dc0b5"]
+    },
+    {
       "id": "D1",
       "track": "decoder",
       "title": "Decoder: execute sequences as they are decoded",
