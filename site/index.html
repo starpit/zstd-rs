@@ -141,6 +141,53 @@
     <h2>How this was measured</h2>
     <div id="method"></div>
   </section>
+
+  <section class="notes" id="contribute">
+    <h2>Run it on your machine</h2>
+    <p class="lede">Results from other machines and operating systems are welcome: each machine
+      gets its own entry in the OS and machine filters above.</p>
+    <ol class="steps">
+      <li><strong>What you need:</strong> Rust 1.87 or newer, a C compiler (the <code>zstd</code>
+        crate builds libzstd), git, and for the corpus bash, curl and unzip. Linux, macOS and
+        Windows should all work, but so far only macOS has been tried. On Windows, run the
+        scripts in Git Bash or WSL, or download the corpus yourself (see step 3).</li>
+      <li><strong>Get the code:</strong>
+        <pre><code>git clone <span data-fill="repo">https://github.com/starpit/zstd-rs</span>
+cd zstd-rs
+git checkout <span data-fill="branch">perf/encode-decode</span></code></pre></li>
+      <li><strong>Get the Silesia corpus</strong> (210 MB, not committed; the Silesia charts need
+        it). Without it the run only measures the small built-in inputs.
+        <pre><code>scripts/fetch-corpus.sh</code></pre>
+        It unpacks <code>silesia.zip</code> from
+        <a href="https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia">the Silesia corpus page</a>
+        into <code>bench-data/corpus/silesia/</code>.</li>
+      <li><strong>Run the suite.</strong> Choose a short name for the machine, like
+        <code>linux-ryzen-7950x</code>, and use it again for later runs. Close what you can,
+        and plug in a laptop: other load makes the times noisy.
+        <pre><code>cd ruzstd
+RUZSTD_BENCH_MACHINE=linux-ryzen-7950x cargo bench --bench suite</code></pre>
+        On Windows in PowerShell: <code>$env:RUZSTD_BENCH_MACHINE="windows-…"; cargo bench --bench suite</code>.
+        A full run took about 20 minutes on a 10-core Apple M5 and writes
+        <code>bench-data/&lt;name&gt;/runs/&lt;commit&gt;-full.json</code>. For a quick try first, add
+        <code>RUZSTD_BENCH_INPUTS=decodecorpus</code>. Instruction and cycle counts are
+        only recorded on macOS; elsewhere the charts show MB/s.</li>
+      <li><strong>Optionally, the commit by commit charts:</strong>
+        <code>RUZSTD_BENCH_MACHINE=&lt;name&gt; scripts/bench-stack.sh master HEAD</code> measures every
+        commit with the quick profile. It builds each commit, so it takes an hour or more, and can
+        be stopped and started again.</li>
+      <li><strong>Look at it:</strong>
+        <pre><code>scripts/build-site.py
+python3 -m http.server -d site 8000</code></pre>
+        then open <code>http://localhost:8000</code>.</li>
+      <li><strong>Send it:</strong> commit <code>bench-data/&lt;name&gt;/</code> (git ignores the
+        corpus) on a fork, and open a pull request against
+        <code data-fill="branch">perf/encode-decode</code> of
+        <a data-fill="repo-link" href="https://github.com/starpit/zstd-rs">starpit/zstd-rs</a>.
+        The files contain the name you chose, the OS, architecture, CPU model, number of cores,
+        the Rust version, the commit and the measurements. They contain no hostname, user name
+        or paths. See <code>bench-data/README.md</code> for the settings and the format.</li>
+    </ol>
+  </section>
 </main>
 
 <div class="tooltip" id="tooltip" role="status" aria-live="polite" hidden></div>

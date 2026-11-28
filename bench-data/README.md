@@ -31,6 +31,24 @@ RUZSTD_BENCH_MACHINE=my-laptop scripts/bench-stack.sh master HEAD
 the OS and CPU (the hostname is never recorded). See the top of `ruzstd/benches/suite.rs` for the
 other settings.
 
+## Contributing results
+
+Results from other machines and operating systems are welcome. You need Rust 1.87 or newer and
+a C compiler (the `zstd` crate builds libzstd); the scripts need bash, and `fetch-corpus.sh`
+curl and unzip.
+
+1. `scripts/fetch-corpus.sh`, then from `ruzstd/`:
+   `RUZSTD_BENCH_MACHINE=<name> cargo bench --bench suite`. Choose a short name for the machine
+   (like `linux-ryzen-7950x`) and keep it for later runs. Close what you can while it runs.
+2. Optionally `RUZSTD_BENCH_MACHINE=<name> scripts/bench-stack.sh master HEAD` for the commit by
+   commit charts (an hour or more).
+3. `scripts/build-site.py` and `python3 -m http.server -d site 8000` to look at the result.
+4. Commit `bench-data/<name>/` and open a pull request against the branch the site is built
+   from.
+
+The result files contain the machine name you chose, the OS, architecture, CPU model, number of
+cores, the Rust version, the commit and the measurements, but no hostname, user name or paths.
+
 ## What is measured
 
 For every input:
