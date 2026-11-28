@@ -248,7 +248,9 @@ function barRows(figure, { title, subtitle, categories, series, format, unit, no
 /** Lines over the commits of the stack, with a crosshair. Values may be null (gaps). */
 function lineChart(figure, { title, subtitle, series, format, unit }) {
   header(figure, title, subtitle);
-  const commits = data.commits;
+  // Up to the last commit any machine measured
+  const commits = data.commits.slice(0, (data.measured_until ?? data.commits.length - 1) + 1);
+  series = series.map((s) => ({ ...s, values: s.values.slice(0, commits.length) }));
   const all = series.flatMap((s) => s.values).filter((v) => v !== null);
   if (all.length === 0) {
     figure.append(el("div", { class: "empty", text: "No commit stack measurements for this input on this machine." }));
@@ -629,74 +631,199 @@ function renderStack() {
     format: (v) => fmt(v),
     unit: decodeInfo.short,
   });
-  renderCommits();
+  renderPlan();
 }
 
-function renderCommits() {
-  const list = document.getElementById("commits");
-  list.replaceChildren();
-  const input = stackInput();
+const DELTA_CASES = [
+  ...LEVELS.map((level) => ({ label: `${level} compression`, filter: { implementation: "ruzstd", operation: "compress", level, threads: 1 } })),
+  { label: "decoding zstd -3", filter: { implementation: "ruzstd", operation: "decompress", frame: "zstd-3" } },
+];
+
+/** How each case changed at commit `i` against the last measured commit before it:
+ * {label, isNew} or {label, speed, size} as ratios after / before (null where not measured) */
+function commitChanges(i, input) {
   const stack = machine() ? machine().stack : [];
-  // The deltas follow the metric chosen for the commit charts
-  const speedMetric = state.metric === "ratio" ? null : state.metric;
-  const lowerIsBetter = speedMetric && !METRICS[speedMetric].higherIsBetter;
-  const cases = [
-    ...LEVELS.map((level) => ({ label: `${level} compression`, filter: { implementation: "ruzstd", operation: "compress", level, threads: 1 } })),
-    { label: "decoding zstd -3", filter: { implementation: "ruzstd", operation: "decompress", frame: "zstd-3" } },
-  ];
+  const run = stack[i];
   let previous = null;
-  data.commits.forEach((commit, i) => {
-    const run = stack[i];
-    const item = el("li");
-    const hash = el("code", { text: commit.short });
-    const head = el("div", { class: "commit-head" }, [
-      el("span", { class: "index", text: i === 0 ? "base" : `#${i}` }),
-      data.repo_url ? el("a", { href: `${data.repo_url}/commit/${commit.commit}` }, [hash]) : hash,
-      el("span", { class: "subject", text: commit.subject }),
-    ]);
-    item.append(head);
-    item.append(el("div", {
-      class: "commit-meta",
-      text: `${commit.author} · ${commit.date.slice(0, 10)} · ${commit.files_changed} files, +${commit.insertions} −${commit.deletions}`,
-    }));
-    if (run && previous) {
-      const deltas = el("div", { class: "deltas" });
-      for (const c of cases) {
-        const before = find(previous, { input, ...c.filter });
-        const after = find(run, { input, ...c.filter });
-        if (!after || after.status !== "ok") continue;
-        if (!before || before.status !== "ok") {
-          deltas.append(el("span", { class: "delta good" }, [document.createTextNode(`${c.label}: `), el("strong", { text: "new" })]));
-          continue;
-        }
-        const change = speedMetric && before[speedMetric] ? 100 * (after[speedMetric] / before[speedMetric] - 1) : 0;
-        const better = lowerIsBetter ? change < 0 : change > 0;
-        if (Math.abs(change) >= 3) {
-          deltas.append(el("span", { class: `delta ${better ? "good" : "bad"}` }, [
-            document.createTextNode(`${c.label} ${METRICS[speedMetric].short} `),
-            el("strong", { text: `${better ? "▲ " : "▼ "}${pct(change)}` }),
-          ]));
-        }
-        if (c.filter.operation === "compress" && after.compressed_bytes !== before.compressed_bytes) {
-          const sizeChange = 100 * (after.compressed_bytes / before.compressed_bytes - 1);
-          if (Math.abs(sizeChange) >= 0.05) {
-            deltas.append(el("span", { class: `delta ${sizeChange < 0 ? "good" : "bad"}` }, [
-              document.createTextNode(`${c.label} size `),
-              el("strong", { text: `${sizeChange < 0 ? "▲ " : "▼ "}${pct(sizeChange)}` }),
-            ]));
-          }
-        }
+  for (let j = i - 1; j >= 0 && !previous; j--) previous = stack[j];
+  if (!run || !previous) return null;
+  const metric = state.metric === "ratio" ? null : state.metric;
+  const changes = [];
+  for (const c of DELTA_CASES) {
+    const before = find(previous, { input, ...c.filter });
+    const after = find(run, { input, ...c.filter });
+    if (!after || after.status !== "ok") continue;
+    if (!before || before.status !== "ok") {
+      changes.push({ label: c.label, isNew: true });
+      continue;
+    }
+    changes.push({
+      label: c.label,
+      speed: metric && before[metric] && after[metric] ? after[metric] / before[metric] : null,
+      size: c.filter.operation === "compress" ? after.compressed_bytes / before.compressed_bytes : null,
+    });
+  }
+  return changes;
+}
+
+/** The changes worth showing, as delta labels */
+function deltaLabels(changes) {
+  const box = el("div", { class: "deltas" });
+  const metric = state.metric === "ratio" ? null : state.metric;
+  const lowerIsBetter = metric && !METRICS[metric].higherIsBetter;
+  for (const c of changes) {
+    if (c.isNew) {
+      box.append(el("span", { class: "delta good" }, [document.createTextNode(`${c.label}: `), el("strong", { text: "new" })]));
+      continue;
+    }
+    if (c.speed !== null) {
+      const change = 100 * (c.speed - 1);
+      const better = lowerIsBetter ? change < 0 : change > 0;
+      if (Math.abs(change) >= 3) {
+        box.append(el("span", { class: `delta ${better ? "good" : "bad"}` }, [
+          document.createTextNode(`${c.label} ${METRICS[metric].short} `),
+          el("strong", { text: `${better ? "▲ " : "▼ "}${pct(change)}` }),
+        ]));
       }
-      if (deltas.childElementCount) item.append(deltas);
-    } else if (!run) {
-      item.append(el("div", { class: "commit-meta", text: "not measured on this machine" }));
     }
-    if (commit.body) {
-      item.append(el("details", {}, [el("summary", { text: "Commit message" }), el("pre", { text: commit.body })]));
+    if (c.size !== null) {
+      const change = 100 * (c.size - 1);
+      if (Math.abs(change) >= 0.05) {
+        box.append(el("span", { class: `delta ${change < 0 ? "good" : "bad"}` }, [
+          document.createTextNode(`${c.label} size `),
+          el("strong", { text: `${change < 0 ? "▲ " : "▼ "}${pct(change)}` }),
+        ]));
+      }
     }
-    list.append(item);
-    if (run) previous = run;
-  });
+  }
+  return box;
+}
+
+function commitItem(i, input) {
+  const commit = data.commits[i];
+  const item = el("li");
+  const hash = el("code", { text: commit.short });
+  item.append(el("div", { class: "commit-head" }, [
+    el("span", { class: "index", text: i === 0 ? "base" : `#${i}` }),
+    data.repo_url ? el("a", { href: `${data.repo_url}/commit/${commit.commit}` }, [hash]) : hash,
+    el("span", { class: "subject", text: commit.subject }),
+  ]));
+  item.append(el("div", {
+    class: "commit-meta",
+    text: `${commit.author} · ${commit.date.slice(0, 10)} · ${commit.files_changed} files, +${commit.insertions} −${commit.deletions}`,
+  }));
+  const changes = commitChanges(i, input);
+  if (changes) {
+    const deltas = deltaLabels(changes);
+    if (deltas.childElementCount) item.append(deltas);
+  } else if (!(machine() && machine().stack[i])) {
+    item.append(el("div", { class: "commit-meta", text: "not measured on this machine" }));
+  }
+  if (commit.body) {
+    item.append(el("details", {}, [el("summary", { text: "Commit message" }), el("pre", { text: commit.body })]));
+  }
+  return item;
+}
+
+const STATUS = {
+  proposed: "proposed",
+  hold: "on hold",
+  open: "open upstream",
+  merged: "merged upstream",
+  fork: "only on this fork",
+  unassigned: "not in the plan",
+};
+
+/** The changes of a pull request: the changes of its commits, multiplied */
+function prChanges(pr, input) {
+  const total = new Map();
+  let measured = 0;
+  for (const i of pr.commit_indices) {
+    const changes = commitChanges(i, input);
+    if (!changes) continue;
+    measured++;
+    for (const c of changes) {
+      const t = total.get(c.label) || { label: c.label, isNew: false, speed: null, size: null };
+      if (c.isNew) t.isNew = true;
+      else {
+        if (c.speed !== null && !t.isNew) t.speed = (t.speed ?? 1) * c.speed;
+        if (c.size !== null && !t.isNew) t.size = (t.size ?? 1) * c.size;
+      }
+      total.set(c.label, t);
+    }
+  }
+  return { changes: [...total.values()], measured };
+}
+
+function prCard(pr, input) {
+  const commits = pr.commit_indices.map((i) => data.commits[i]);
+  const insertions = commits.reduce((n, c) => n + c.insertions, 0);
+  const deletions = commits.reduce((n, c) => n + c.deletions, 0);
+  const authors = [...new Set(commits.map((c) => c.author))];
+  const card = el("li", { class: "pr", id: `pr-${pr.id}` });
+  const head = el("div", { class: "pr-head" }, [
+    el("span", { class: "pr-id", text: pr.id }),
+    el("span", { class: "pr-title", text: pr.title }),
+    el("span", { class: `pr-status status-${pr.status}`, text: STATUS[pr.status] || pr.status }),
+  ]);
+  if (pr.upstream_pr && data.plan.upstream) {
+    head.append(el("a", { href: `https://github.com/${data.plan.upstream}/pull/${pr.upstream_pr}`, text: `#${pr.upstream_pr}` }));
+  }
+  card.append(head);
+  const meta = [`${commits.length} commit${commits.length === 1 ? "" : "s"}`, `+${insertions} −${deletions}`, authors.join(", ")];
+  if (pr.depends_on && pr.depends_on.length) meta.push(`builds on ${pr.depends_on.join(", ")}`);
+  card.append(el("div", { class: "commit-meta", text: meta.join(" · ") }));
+  card.append(el("p", { class: "pr-summary", text: pr.summary }));
+  if (pr.work) card.append(el("p", { class: "pr-work" }, [el("strong", { text: "To do: " }), document.createTextNode(pr.work)]));
+  if (pr.track !== "fork") {
+    const { changes, measured } = prChanges(pr, input);
+    if (measured) {
+      const deltas = deltaLabels(changes);
+      if (deltas.childElementCount) card.append(deltas);
+      if (measured < pr.commit_indices.length) {
+        card.append(el("div", { class: "commit-meta", text: `measured on ${measured} of its ${pr.commit_indices.length} commits` }));
+      }
+    } else {
+      card.append(el("div", { class: "commit-meta", text: "not measured commit by commit yet" }));
+    }
+  }
+  const list = el("ol", { class: "commits" }, pr.commit_indices.map((i) => commitItem(i, input)));
+  card.append(el("details", { class: "pr-commits" }, [el("summary", { text: `The ${commits.length} commit${commits.length === 1 ? "" : "s"}` }), list]));
+  return card;
+}
+
+function renderPlan() {
+  const box = document.getElementById("plan");
+  box.replaceChildren();
+  const input = stackInput();
+  const plan = data.plan;
+  const lede = document.getElementById("plan-lede");
+  if (!plan) {
+    lede.textContent = "No plan for pull requests yet (pr-plan.json); the commits in order:";
+    box.append(el("ol", { class: "commits" }, data.commits.map((_, i) => commitItem(i, input))));
+    return;
+  }
+  const metric = state.metric === "ratio" ? null : METRICS[state.metric];
+  lede.replaceChildren(
+    document.createTextNode(`${plan.about} `),
+    document.createTextNode(`The changes listed are measured on ${input}` +
+      (metric ? ` in ${metric.label} (the commit chart metric) and compressed size, leaving out changes below 3%. ` : " in compressed size. ") +
+      "A pull request's change multiplies the changes of its commits, each measured against the commit before it on this branch."),
+  );
+  const tracks = [...plan.tracks, { id: null, title: "Not in the plan yet", about: "" }];
+  for (const track of tracks) {
+    const prs = plan.prs.filter((pr) => pr.track === track.id);
+    if (!prs.length) continue;
+    box.append(el("h3", { text: track.title }));
+    if (track.about) {
+      const about = el("p", { class: "lede", text: `${track.about} ` });
+      for (const n of track.upstream_prs || []) {
+        about.append(el("a", { href: `https://github.com/${plan.upstream}/pull/${n}`, text: `Upstream #${n}` }), document.createTextNode(" "));
+      }
+      box.append(about);
+    }
+    box.append(el("ol", { class: "prs" }, prs.map((pr) => prCard(pr, input))));
+  }
 }
 
 function renderMethod() {
