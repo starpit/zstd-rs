@@ -35,6 +35,31 @@ pub fn decode_sequences<E: From<DecodeSequenceError>>(
     scratch: &mut FSEScratch,
     execute: impl ExecuteSequence<E>,
 ) -> Result<(), E> {
+    #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "bmi2")))]
+    if crate::cpu::has_bmi2() {
+        #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+        fn decode_sequences_bmi2<E: From<DecodeSequenceError>>(
+            section: &SequencesHeader,
+            source: &[u8],
+            scratch: &mut FSEScratch,
+            execute: impl ExecuteSequence<E>,
+        ) -> Result<(), E> {
+            decode_sequences_inlined(section, source, scratch, execute)
+        }
+        // SAFETY: the CPU has the features the function is compiled for
+        return unsafe { decode_sequences_bmi2(section, source, scratch, execute) };
+    }
+    decode_sequences_inlined(section, source, scratch, execute)
+}
+
+/// [`decode_sequences`], inlined into the variants for different CPU features
+#[inline(always)]
+fn decode_sequences_inlined<E: From<DecodeSequenceError>>(
+    section: &SequencesHeader,
+    source: &[u8],
+    scratch: &mut FSEScratch,
+    execute: impl ExecuteSequence<E>,
+) -> Result<(), E> {
     let bytes_read = maybe_update_fse_tables(section, source, scratch)?;
 
     vprintln!("Updating tables used {} bytes", bytes_read);

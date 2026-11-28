@@ -208,6 +208,25 @@ impl HuffmanTable {
         brs: &mut [BitReaderReversed<'_>; 4],
         outs: [&mut [u8]; 4],
     ) {
+        #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "bmi2")))]
+        if crate::cpu::has_bmi2() {
+            #[target_feature(enable = "bmi1,bmi2,lzcnt")]
+            fn decode_4_streams_bmi2(
+                table: &HuffmanTable,
+                brs: &mut [BitReaderReversed<'_>; 4],
+                outs: [&mut [u8]; 4],
+            ) {
+                table.decode_4_streams_inlined(brs, outs);
+            }
+            // SAFETY: the CPU has the features the function is compiled for
+            return unsafe { decode_4_streams_bmi2(self, brs, outs) };
+        }
+        self.decode_4_streams_inlined(brs, outs);
+    }
+
+    /// [`HuffmanTable::decode_4_streams`], inlined into the variants for different CPU features
+    #[inline(always)]
+    fn decode_4_streams_inlined(&self, brs: &mut [BitReaderReversed<'_>; 4], outs: [&mut [u8]; 4]) {
         if self.use_double {
             self.decode_4_streams_double(brs, outs);
         } else {
@@ -247,6 +266,7 @@ impl HuffmanTable {
     /// Like [`HuffmanTable::decode_4_streams_single`], with up to two symbols per lookup (like
     /// `HUF_decompress4X2` in libzstd). The streams advance at different speeds, so the loop
     /// runs while each has room for 5 lookups of two bytes; each stream finishes on its own.
+    #[inline(always)]
     fn decode_4_streams_double(&self, brs: &mut [BitReaderReversed<'_>; 4], outs: [&mut [u8]; 4]) {
         const LOOKUPS_PER_REFILL: usize = 56 / MAX_MAX_NUM_BITS as usize;
         const MAX_BYTES_PER_REFILL: usize = 2 * LOOKUPS_PER_REFILL;
@@ -323,6 +343,7 @@ impl HuffmanTable {
     /// The four streams are independent, so decoding them in one loop lets the CPU overlap them.
     /// After a refill at least 56 bits are available, enough for 5 symbols of at most
     /// [`MAX_MAX_NUM_BITS`] bits per stream before the next refill (like libzstd).
+    #[inline(always)]
     fn decode_4_streams_single(&self, brs: &mut [BitReaderReversed<'_>; 4], outs: [&mut [u8]; 4]) {
         const SYMBOLS_PER_REFILL: usize = 56 / MAX_MAX_NUM_BITS as usize;
         let max_bits = self.max_num_bits;
