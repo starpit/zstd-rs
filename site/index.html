@@ -16,8 +16,16 @@
 </header>
 
 <div class="filters" role="group" aria-label="Filters">
+  <label>OS <select id="os"></select></label>
   <label>Machine <select id="machine"></select></label>
+  <label>Run <select id="run"></select></label>
   <label>Input <select id="input"></select></label>
+  <label>Speed as <select id="speed">
+    <option value="mb_per_s_median">MB/s, median</option>
+    <option value="mb_per_s_best">MB/s, best run</option>
+    <option value="cycles_per_byte">Cycles per byte</option>
+    <option value="instructions_per_byte">Instructions per byte</option>
+  </select></label>
   <label>Commit chart metric <select id="metric">
     <option value="instructions_per_byte">Instructions per byte</option>
     <option value="cycles_per_byte">Cycles per byte</option>
@@ -30,10 +38,11 @@
   <section class="kpis" id="kpis" aria-label="Headline numbers"></section>
 
   <section>
-    <h2>Compression against libzstd</h2>
+    <h2>Compression against libzstd and the ruzstd release</h2>
     <p class="lede">Each ruzstd level next to the libzstd level it is modeled on: <code>Fastest</code>
-      / 1, <code>Default</code> / 3, <code>Better</code> / 7, <code>Best</code> / 11. From the newest
-      full run of the suite on this machine.</p>
+      / 1, <code>Default</code> / 3, <code>Better</code> / 7, <code>Best</code> / 11, and next to the
+      latest ruzstd release from crates.io where it has the level (– where it doesn't). From the
+      chosen run of the suite.</p>
     <div class="grid">
       <figure class="card" id="chart-size"></figure>
       <figure class="card" id="chart-speed"></figure>
@@ -43,48 +52,19 @@
 
   <section>
     <h2>Decompression</h2>
-    <p class="lede">Decoding frames made by libzstd and by ruzstd, with ruzstd's
-      <code>FrameDecoder::decode_all_to_vec</code> and with libzstd.</p>
+    <p class="lede">Decoding frames made by libzstd and by ruzstd, with
+      <code>FrameDecoder::decode_all_to_vec</code> of the commit and of the release, and with libzstd.</p>
     <figure class="card wide" id="chart-decode"></figure>
+    <p class="lede">Every input of the run, decoding one kind of frame:
+      <label class="inline">Frame <select id="frame"></select></label></p>
+    <figure class="card wide" id="chart-decode-inputs"></figure>
   </section>
 
   <section class="notes" id="decode-status">
     <h2>Decoding: where it stands</h2>
-    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>. The decode chart above
-      and the commit charts below come from the last run of the suite, which predates most of
-      the decode commits. Until the suite runs again, the numbers below are the newest.</p>
-
-    <div class="card wide">
-      <p><strong>Decoding Silesia is at 0.88–1.04× libzstd's speed</strong>, up from about 0.6×
-        before the decode work. 10 of the 24 file and level pairs are at 0.97× or better.</p>
-      <table>
-        <caption class="chart-subtitle">Decoding speed in MB/s (best iteration), ruzstd
-          <code>decode_all_to_vec</code> and libzstd, frames made by the <code>zstd</code> CLI</caption>
-        <thead>
-          <tr><th>File</th><th>-1 ruzstd</th><th>-1 libzstd</th><th>-1 ratio</th>
-            <th>-3 ruzstd</th><th>-3 libzstd</th><th>-3 ratio</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>dickens</td><td>1662</td><td>1756</td><td>0.95</td><td>1366</td><td>1379</td><td>0.99</td></tr>
-          <tr><td>mozilla</td><td>1584</td><td>1604</td><td>0.99</td><td>1511</td><td>1520</td><td>0.99</td></tr>
-          <tr><td>mr</td><td>1624</td><td>1784</td><td>0.91</td><td>1512</td><td>1521</td><td>0.99</td></tr>
-          <tr><td>nci</td><td>3101</td><td>2998</td><td>1.03</td><td>3030</td><td>2912</td><td>1.04</td></tr>
-          <tr><td>ooffice</td><td>1307</td><td>1416</td><td>0.92</td><td>1300</td><td>1274</td><td>1.02</td></tr>
-          <tr><td>osdb</td><td>1893</td><td>2012</td><td>0.94</td><td>1853</td><td>2001</td><td>0.93</td></tr>
-          <tr><td>reymont</td><td>1639</td><td>1750</td><td>0.94</td><td>1577</td><td>1625</td><td>0.97</td></tr>
-          <tr><td>samba</td><td>2148</td><td>2334</td><td>0.92</td><td>2066</td><td>2209</td><td>0.94</td></tr>
-          <tr><td>sao</td><td>1338</td><td>1408</td><td>0.95</td><td>1038</td><td>1186</td><td>0.88</td></tr>
-          <tr><td>webster</td><td>1688</td><td>1811</td><td>0.93</td><td>1463</td><td>1530</td><td>0.96</td></tr>
-          <tr><td>x-ray</td><td>1505</td><td>1492</td><td>1.01</td><td>1150</td><td>1151</td><td>1.00</td></tr>
-          <tr><td>xml</td><td>2834</td><td>3071</td><td>0.92</td><td>2827</td><td>3052</td><td>0.93</td></tr>
-        </tbody>
-      </table>
-      <p class="chart-subtitle">How: Apple M5. Each file is decoded 15 times per round, three
-        rounds interleaved with libzstd (<code>zstd::bulk::Decompressor</code>), best iteration
-        kept. Other builds were running (load average about 23 on 10 cores), so treat each
-        ratio as ±2%. Measured in CPU cycles of the process, which load doesn't affect, the gap
-        on the worst files is 10–15%.</p>
-    </div>
+    <p class="lede">Notes from 2026-11-27, at <code>5edc88a</code>. The numbers come from the chosen
+      run of the suite, see the decompression charts above.</p>
+    <div class="card wide" id="decode-headline"></div>
 
     <h3>What got it there</h3>
     <p class="lede">All are in the commit list below. Each is modeled on what libzstd does:</p>

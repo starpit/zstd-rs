@@ -57,6 +57,8 @@ def compact(result_file):
         results.append(entry)
     meta = {k: data[k] for k in ("kind", "profile", "timestamp", "commit", "dirty", "subject",
                                  "machine", "rustc", "threads", "counters", "inputs")}
+    # The version of the ruzstd release measured next to the commit (older files don't have it)
+    meta["release"] = data.get("release")
     return {**meta, "results": results}
 
 
@@ -122,10 +124,14 @@ def main():
         if not runs and not stack_runs:
             continue
         info = (runs or list(stack_runs.values()))[-1]["machine"]
+        # Newest first; the site starts with the newest full run of a clean checkout
+        runs.sort(key=lambda r: r["timestamp"], reverse=True)
+        preferred = max(range(len(runs)), default=None,
+                        key=lambda i: (runs[i]["profile"] == "full", not runs[i]["dirty"], runs[i]["timestamp"]))
         machines[machine_dir.name] = {
             "machine": info,
-            # The newest full run, preferring a clean checkout
-            "latest": max(runs, key=lambda r: (r["profile"] == "full", not r["dirty"], r["timestamp"]), default=None),
+            "runs": runs,
+            "default_run": preferred,
             "stack": [stack_runs.get(c["commit"]) for c in stack],
         }
 
