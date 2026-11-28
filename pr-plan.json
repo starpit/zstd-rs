@@ -163,6 +163,16 @@
       "commits": ["3ecd0a7"]
     },
     {
+      "id": "D7",
+      "track": "decoder",
+      "title": "Decoder: hot loops compiled for BMI2 too, chosen at run time on x86-64",
+      "status": "hold",
+      "summary": "Like libzstd's DYNAMIC_BMI2: decode_sequences and the four-stream Huffman loop get a second copy compiled for BMI1, BMI2 and LZCNT, chosen when the CPU has them, so the bit readers' variable shifts become shlx/shrx instead of shifts by cl. Only in std builds for x86-64; other targets compile as before. Independent of #138, and would apply to its loops as well.",
+      "work": "Measure on the Xeon, where decoding runs at about 0.7× libzstd.",
+      "depends_on": ["D6"],
+      "commits": ["2890402"]
+    },
+    {
       "id": "B1",
       "track": "bench",
       "title": "A benchmark suite against libzstd and the latest release",
