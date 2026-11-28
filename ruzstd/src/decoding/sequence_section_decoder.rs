@@ -356,6 +356,7 @@ unsafe fn next_sequence<const UNCHECKED: bool, const UPDATE: bool>(
 
 /// The 8 bytes at `ip`, of which `consumed` bits are consumed, left aligned with a 1 below them
 /// (like the fast Huffman loops): the position of the 1 says how many bits are consumed.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn marked_bits(ip: *const u8, consumed: u8) -> u64 {
     // SAFETY: `BitReaderReversed::window` gave a position with 8 bytes of the source
@@ -369,6 +370,7 @@ fn marked_bits(ip: *const u8, consumed: u8) -> u64 {
 /// # Safety
 /// The pointer must stay within the source: there must be at least the whole bytes consumed
 /// before it.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn refill_marked(ip: &mut *const u8, bits: &mut u64) {
     let consumed = bits.trailing_zeros();
@@ -380,6 +382,7 @@ unsafe fn refill_marked(ip: &mut *const u8, bits: &mut u64) {
 }
 
 /// Takes `n1`, `n2` and `n3` bits (at most 56 together, all available) from the top of `bits`
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn take_bits(bits: &mut u64, n1: u8, n2: u8, n3: u8) -> (u64, u64, u64) {
     let sum = u32::from(n1 + n2 + n3);
@@ -395,6 +398,7 @@ fn take_bits(bits: &mut u64, n1: u8, n2: u8, n3: u8) -> (u64, u64, u64) {
 ///
 /// # Safety
 /// There must be more bytes before `ip` than the sequence reads (at most 89 bits).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn fast_sequence(
     ip: &mut *const u8,
@@ -458,9 +462,12 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>, const NEW_OFFSETS:
     let tables = split_seq_tables(&scratch.seq_tables);
 
     let mut seq_idx = 0;
-    // The fast loop below, while it can: the reader as a pointer into the source and the bits
-    // there, like the fast Huffman loops, and the three tables through one pointer. Fewer values
-    // stay live than with the reader and three tables, so they fit the registers of x86-64.
+    // On x86-64 the fast loop below, while it can: the reader as a pointer into the source and
+    // the bits there, like the fast Huffman loops, and the three tables through one pointer.
+    // Fewer values stay live than with the reader and three tables, so they fit the 16
+    // registers. Where there are more registers (aarch64 has 31) it takes more instructions
+    // than the loop after it.
+    #[cfg(target_arch = "x86_64")]
     if let Some((index, consumed)) = br.window() {
         const UNROLL: u32 = 4;
         let source = br.source();
@@ -492,6 +499,27 @@ fn decode_sequences_without_rle<E: From<DecodeSequenceError>, const NEW_OFFSETS:
             }
         }
         br.set_window(ip as usize - start as usize, bits.trailing_zeros() as u8);
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        const UNROLL: u32 = 4;
+        // A sequence reads at most 16 + 16 + 31 extra bits and 9 + 9 + 8 bits for the states.
+        // Unchecked refills can't run out of input while four sequences read at most 4 * 89
+        // bits, 45 bytes.
+        const MAX_BYTES_READ_PER_LOOP: usize = 48;
+        if section.num_sequences > UNROLL {
+            while seq_idx < section.num_sequences - UNROLL
+                && br.byte_idx() > MAX_BYTES_READ_PER_LOOP
+            {
+                for _ in 0..UNROLL {
+                    // SAFETY: more than the bytes UNROLL sequences read are left
+                    let sequence = unsafe { next_sequence::<true, true>(br, tables, &mut states) };
+                    execute.execute::<NEW_OFFSETS>(sequence)?;
+                }
+                seq_idx += UNROLL;
+            }
+        }
     }
 
     while seq_idx < section.num_sequences {

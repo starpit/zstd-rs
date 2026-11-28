@@ -32,6 +32,12 @@ impl<'s> BitReaderReversed<'s> {
         self.index as isize * 8 + (64 - self.bits_consumed as isize) - self.extra_bits as isize
     }
 
+    /// How many bytes are definitely still unread in the stream
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn byte_idx(&self) -> usize {
+        self.index
+    }
+
     pub fn new(source: &'s [u8]) -> BitReaderReversed<'s> {
         BitReaderReversed {
             index: source.len(),
