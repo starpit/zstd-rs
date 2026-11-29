@@ -1,3 +1,8 @@
+// Parts of this file follow libzstd's lib/compress/zstd_preSplit.c and the block splitting of
+// lib/compress/zstd_compress.c.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 //! Decides where to end a block before compressing it, a port of the pre-splitter of the
 //! reference implementation (`zstd_preSplit.c`).
 //!

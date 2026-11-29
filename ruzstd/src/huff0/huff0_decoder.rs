@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's lib/decompress/huf_decompress.c.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 //! Utilities for decoding Huff0 encoded huffman data.
 
 use crate::bit_io::BitReaderReversed;

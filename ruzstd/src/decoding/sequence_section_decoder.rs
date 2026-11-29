@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's lib/decompress/zstd_decompress_block.c.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 use super::super::blocks::sequence_section::ModeType;
 use super::super::blocks::sequence_section::Sequence;
 use super::super::blocks::sequence_section::SequencesHeader;

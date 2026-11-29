@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's lib/dictBuilder/fastcover.c, cover.c and zdict.c, which it ports.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 //! Dictionaries in the format of the reference implementation, trained like its
 //! `ZDICT_trainFromBuffer`: FastCover picks the content (`lib/dictBuilder/fastcover.c`), and the
 //! entropy tables come from compressing the samples against it (`ZDICT_finalizeDictionary` in

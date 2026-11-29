@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's lib/decompress/zstd_decompress_block.c.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 use super::decode_buffer::{copy_match_to, wildcopy, DecodeBuffer, WILDCOPY_OVERLENGTH};
 use crate::blocks::sequence_section::Sequence;
 use crate::decoding::errors::ExecuteSequencesError;

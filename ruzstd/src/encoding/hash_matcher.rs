@@ -1,3 +1,8 @@
+// Parts of this file follow libzstd's lib/compress/zstd_fast.c, zstd_double_fast.c and zstd_lazy.c, and the
+// parameters of its levels in lib/compress/clevels.h.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 //! Match finders used for [`super::CompressionLevel::Fastest`] and [`super::CompressionLevel::Default`].
 //!
 //! They follow the "fast" and "double fast" strategies the reference implementation uses for its

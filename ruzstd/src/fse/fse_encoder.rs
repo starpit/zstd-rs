@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's lib/compress/fse_compress.c.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 use crate::bit_io::BitWriter;
 use alloc::vec::Vec;
 

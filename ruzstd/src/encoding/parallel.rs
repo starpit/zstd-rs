@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's multithreaded mode (lib/compress/zstdmt_compress.c).
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 //! Compressing on multiple threads, like the multithreaded mode of the reference implementation.
 //!
 //! The input is split into jobs of a few times the window size that are compressed independently

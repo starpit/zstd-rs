@@ -1,3 +1,7 @@
+// Parts of this file follow libzstd's lib/compress/huf_compress.c and lib/compress/hist.c.
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 use alloc::vec::Vec;
 
 use crate::{

@@ -1,3 +1,8 @@
+// Parts of this file follow libzstd's lib/decompress/zstd_decompress_block.c and lib/common/zstd_internal.h
+// (wildcopy and the copies of overlapping matches).
+// libzstd: Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Used under its
+// BSD license, in LICENSE-zstd (libzstd is also available under the GPLv2).
+
 use crate::decoding::dictionary::{Dictionary, Shared};
 use crate::io::{Error, Read, Write};
 use alloc::vec::Vec;
