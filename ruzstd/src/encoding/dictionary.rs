@@ -1,7 +1,6 @@
 //! Compressing against a dictionary
 
-use alloc::vec::Vec;
-
+use crate::decoding::dictionary::Shared;
 use crate::decoding::errors::DictionaryDecodeError;
 use crate::decoding::Dictionary;
 use crate::fse::fse_encoder::FSETable;
@@ -10,11 +9,13 @@ use crate::huff0::huff0_encoder::HuffmanTable;
 /// A dictionary prepared for compressing against it, see [`crate::encoding::FrameCompressor::set_dictionary`].
 ///
 /// Frames compressed against it name its ID, and decoding them needs the same dictionary.
+/// Cloning it is cheap (the content is shared), for compressors on several threads.
+#[derive(Clone)]
 pub struct EncoderDictionary {
     /// The ID frames name, `None` for a raw content dictionary
     pub(crate) id: Option<u32>,
     /// What matches can refer to before the frame's data
-    pub(crate) content: Vec<u8>,
+    pub(crate) content: Shared<[u8]>,
     /// The Huffman table the first block can use for its literals
     pub(crate) huffman: Option<HuffmanTable>,
     /// The tables of literal lengths, match lengths and offsets the first block can repeat
@@ -42,7 +43,7 @@ impl EncoderDictionary {
     pub fn raw_content(content: &[u8]) -> Self {
         Self {
             id: None,
-            content: content.to_vec(),
+            content: Shared::from(content),
             huffman: None,
             fse: None,
             offset_hist: [1, 4, 8],
@@ -57,7 +58,7 @@ impl EncoderDictionary {
         Self {
             // An ID of 0 means no dictionary in a frame header
             id: (dict.id != 0).then_some(dict.id),
-            content: dict.dict_content.clone(),
+            content: Shared::from(dict.dict_content.as_slice()),
             huffman: dict
                 .huf
                 .table

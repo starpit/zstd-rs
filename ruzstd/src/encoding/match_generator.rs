@@ -21,6 +21,9 @@ pub struct MatchGeneratorDriver {
     vec_pool: Vec<Vec<u8>>,
     matcher: HashMatcher,
     slice_size: usize,
+    /// The matcher right after the last [`Matcher::prime`], so the next frame against the same
+    /// dictionary doesn't index it again
+    primed: Option<HashMatcher>,
 }
 
 impl MatchGeneratorDriver {
@@ -30,6 +33,7 @@ impl MatchGeneratorDriver {
             vec_pool: Vec::new(),
             matcher: HashMatcher::new(),
             slice_size,
+            primed: None,
         }
     }
 }
@@ -46,7 +50,7 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn prime(&mut self, content: &[u8]) {
-        self.matcher.prime(content);
+        self.matcher.prime_with_snapshot(content, &mut self.primed);
     }
 
     fn window_size(&self) -> u64 {

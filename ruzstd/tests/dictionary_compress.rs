@@ -139,3 +139,40 @@ fn trained_dictionaries_work_with_both_implementations() {
         assert!(sizes[0] as f64 <= sizes[1] as f64 * 1.05, "{:?}", sizes);
     }
 }
+
+/// One compressor for many frames, and a change of dictionary in between: frames must not use the
+/// indexed content of the dictionary before. Decoded by decoders sharing one parsed dictionary.
+#[test]
+fn reused_compressor_and_shared_dictionaries() {
+    use std::sync::Arc;
+    let samples = samples();
+    let (first, second) = samples.split_at(samples.len() / 2);
+    let dict_a = zstd::dict::from_samples(first, 16 * 1024).unwrap();
+    let dict_b = zstd::dict::from_samples(second, 16 * 1024).unwrap();
+    let shared_a = Arc::new(Dictionary::decode_dict(&dict_a).unwrap());
+    let shared_b = Arc::new(Dictionary::decode_dict(&dict_b).unwrap());
+    let mut compressor = FrameCompressor::new(CompressionLevel::Default);
+    for (dictionary, shared) in [
+        (&dict_a, &shared_a),
+        (&dict_b, &shared_b),
+        (&dict_a, &shared_a),
+    ] {
+        compressor.set_dictionary(EncoderDictionary::new(dictionary).unwrap());
+        for sample in &samples {
+            compressor.set_source(sample.as_slice());
+            compressor.set_drain(Vec::new());
+            compressor.compress();
+            let frame = compressor.take_drain().unwrap();
+            let mut decoder = FrameDecoder::new();
+            decoder.add_shared_dict(Arc::clone(shared));
+            let mut output = Vec::with_capacity(sample.len());
+            decoder.decode_all_to_vec(&frame, &mut output).unwrap();
+            assert_eq!(&output, sample);
+            // The same frame as a fresh compressor makes it
+            assert_eq!(
+                frame,
+                compress(Some(dictionary), sample, CompressionLevel::Default)
+            );
+        }
+    }
+}

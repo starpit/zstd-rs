@@ -226,6 +226,48 @@ impl HashMatcher {
         self.block_start = self.block_end;
     }
 
+    /// Whether this matcher is right after [`HashMatcher::prime`] with `content` for `strategy`
+    fn primed_with(&self, strategy: Strategy, content: &[u8]) -> bool {
+        let kept = &content[content.len().saturating_sub(self.window_size())..];
+        self.strategy == strategy
+            && self.block_start == self.filled
+            && self.history[..self.filled] == *kept
+    }
+
+    /// Becomes `primed` (a matcher right after [`HashMatcher::prime`]) again, copying its
+    /// indexed state instead of indexing the content anew, in the buffers this one already has
+    pub(crate) fn restore(&mut self, primed: &HashMatcher) {
+        self.strategy = primed.strategy;
+        if self.history.len() < primed.filled {
+            self.history.resize(primed.filled, 0);
+        }
+        self.history[..primed.filled].copy_from_slice(&primed.history[..primed.filled]);
+        self.block_start = primed.block_start;
+        self.block_end = primed.block_end;
+        self.filled = primed.filled;
+        self.table.clone_from(&primed.table);
+        self.long_table.clone_from(&primed.long_table);
+        self.next_to_insert = primed.next_to_insert;
+        self.tags.clone_from(&primed.tags);
+        self.recent_offsets = primed.recent_offsets;
+    }
+
+    /// [`HashMatcher::prime`], restoring `snapshot` if it was primed with the same content and
+    /// strategy, else priming and keeping a snapshot for the next frame
+    pub(crate) fn prime_with_snapshot(
+        &mut self,
+        content: &[u8],
+        snapshot: &mut Option<HashMatcher>,
+    ) {
+        match snapshot {
+            Some(primed) if primed.primed_with(self.strategy, content) => self.restore(primed),
+            _ => {
+                self.prime(content);
+                *snapshot = Some(self.clone());
+            }
+        }
+    }
+
     /// The block that was last committed
     pub(crate) fn current_block(&self) -> &[u8] {
         &self.history[self.block_start..self.block_end]

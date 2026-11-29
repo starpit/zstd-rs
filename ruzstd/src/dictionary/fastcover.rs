@@ -356,7 +356,7 @@ fn analyze_entropy(content: &[u8], samples: &[u8], sizes: &[usize], output: &mut
         if block.is_empty() {
             continue;
         }
-        matcher.clone_from(&primed);
+        matcher.restore(&primed);
         matcher.add_block(block);
         sequences.clear();
         matcher.start_matching_into(&mut sequences);
