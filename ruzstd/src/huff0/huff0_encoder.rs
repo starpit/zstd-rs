@@ -6,6 +6,7 @@ use crate::{
 };
 
 /// Writes only the description of `table`, as a dictionary holds it
+#[cfg(feature = "dict_builder")]
 pub(crate) fn write_table_description(table: &HuffmanTable, output: &mut Vec<u8>) {
     let mut writer = BitWriter::from(output);
     HuffmanEncoder::new(table, &mut writer).write_table();
@@ -249,6 +250,7 @@ impl HuffmanTable {
     }
 
     /// The length of the longest code
+    #[cfg(feature = "dict_builder")]
     pub(crate) fn max_num_bits(&self) -> u8 {
         self.codes[..self.num_symbols]
             .iter()

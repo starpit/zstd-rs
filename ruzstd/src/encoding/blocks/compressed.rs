@@ -143,6 +143,7 @@ pub fn compress_block<M: Matcher>(
 /// Calls `code` with the codes of the literal length, the match length and the offset of each
 /// sequence, as a block starting with `offset_hist` encodes them (for statistics like those of
 /// the dictionary trainer)
+#[cfg(feature = "dict_builder")]
 pub(crate) fn for_each_code(
     sequences: &BlockSequences,
     mut offset_hist: [u32; 3],

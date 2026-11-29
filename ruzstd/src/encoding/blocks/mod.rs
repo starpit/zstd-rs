@@ -5,5 +5,6 @@
 //! in this module.
 mod compressed;
 
+#[cfg(feature = "dict_builder")]
 pub(crate) use compressed::for_each_code;
 pub(super) use compressed::*;
