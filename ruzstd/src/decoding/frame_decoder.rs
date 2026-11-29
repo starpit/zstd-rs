@@ -7,7 +7,7 @@
 use super::frame;
 use crate::decoding;
 use crate::decoding::block_decoder::{BlockSource, Reader};
-use crate::decoding::dictionary::Dictionary;
+use crate::decoding::dictionary::{Dictionary, Shared};
 use crate::decoding::errors::FrameDecoderError;
 use crate::decoding::scratch::DecoderScratch;
 use crate::io::{Error, Read, Write};
@@ -80,7 +80,7 @@ pub const DEFAULT_MAX_WINDOW_SIZE: u64 = 1024 * 1024 * 128;
 /// ```
 pub struct FrameDecoder {
     state: Option<FrameDecoderState>,
-    dicts: BTreeMap<u32, Dictionary>,
+    dicts: BTreeMap<u32, Shared<Dictionary>>,
     max_window_size: u64,
 }
 
@@ -235,8 +235,15 @@ impl FrameDecoder {
 
     /// Add a dict to the FrameDecoder that can be used when needed. The FrameDecoder uses the appropriate one dynamically
     pub fn add_dict(&mut self, dict: Dictionary) -> Result<(), FrameDecoderError> {
-        self.dicts.insert(dict.id, dict);
+        self.dicts.insert(dict.id, Shared::new(dict));
         Ok(())
+    }
+
+    /// Like [`FrameDecoder::add_dict`], with a dictionary other decoders (on other threads, too)
+    /// share: it is parsed once and never copied, not even for each frame
+    #[cfg(target_has_atomic = "ptr")]
+    pub fn add_shared_dict(&mut self, dict: alloc::sync::Arc<Dictionary>) {
+        self.dicts.insert(dict.id, dict);
     }
 
     pub fn force_dict(&mut self, dict_id: u32) -> Result<(), FrameDecoderError> {

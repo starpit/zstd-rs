@@ -1,3 +1,4 @@
+use crate::decoding::dictionary::{Dictionary, Shared};
 use crate::io::{Error, Read, Write};
 use alloc::vec::Vec;
 #[cfg(feature = "hash")]
@@ -11,7 +12,8 @@ pub struct DecodeBuffer {
     /// The ring buffer while decoding in place (see [`DecodeBuffer::start_in_place`]), kept for
     /// the next frame that needs it instead of allocating it again
     parked: RingBuffer,
-    pub dict_content: Vec<u8>,
+    /// The dictionary of the frame, if it has one: matches can reach into its content
+    pub dict: Option<Shared<Dictionary>>,
 
     pub window_size: usize,
     total_output_counter: u64,
@@ -42,7 +44,7 @@ impl DecodeBuffer {
         DecodeBuffer {
             buffer: Storage::Ring(RingBuffer::new()),
             parked: RingBuffer::new(),
-            dict_content: Vec::new(),
+            dict: None,
             window_size,
             total_output_counter: 0,
             #[cfg(feature = "hash")]
@@ -58,7 +60,7 @@ impl DecodeBuffer {
     pub fn reset(&mut self, window_size: usize) {
         self.window_size = window_size;
         self.buffer.clear();
-        self.dict_content.clear();
+        self.dict = None;
         self.total_output_counter = 0;
         #[cfg(feature = "hash")]
         {
@@ -182,24 +184,25 @@ impl DecodeBuffer {
         if self.total_output_counter <= self.window_size as u64 {
             // at least part of that repeat is from the dictionary content
             let bytes_from_dict = offset - self.buffer.len();
+            let dict_content: &[u8] = self.dict.as_deref().map_or(&[], |d| &d.dict_content);
 
-            if bytes_from_dict > self.dict_content.len() {
+            if bytes_from_dict > dict_content.len() {
                 return Err(DecodeBufferError::NotEnoughBytesInDictionary {
-                    got: self.dict_content.len(),
+                    got: dict_content.len(),
                     need: bytes_from_dict,
                 });
             }
 
             if bytes_from_dict < match_length {
-                let dict_slice = &self.dict_content[self.dict_content.len() - bytes_from_dict..];
+                let dict_slice = &dict_content[dict_content.len() - bytes_from_dict..];
                 self.buffer.extend(dict_slice);
 
                 self.total_output_counter += bytes_from_dict as u64;
                 return self.repeat(self.buffer.len(), match_length - bytes_from_dict);
             } else {
-                let low = self.dict_content.len() - bytes_from_dict;
+                let low = dict_content.len() - bytes_from_dict;
                 let high = low + match_length;
-                let dict_slice = &self.dict_content[low..high];
+                let dict_slice = &dict_content[low..high];
                 self.buffer.extend(dict_slice);
             }
             Ok(())

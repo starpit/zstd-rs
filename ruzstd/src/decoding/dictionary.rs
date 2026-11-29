@@ -39,6 +39,13 @@ pub struct Dictionary {
 /// This 4 byte (little endian) magic number refers to the start of a dictionary
 pub const MAGIC_NUM: [u8; 4] = [0x37, 0xA4, 0x30, 0xEC];
 
+/// How decoders share a dictionary without copying it: [`alloc::sync::Arc`], or
+/// [`alloc::rc::Rc`] on targets without atomics
+#[cfg(target_has_atomic = "ptr")]
+pub(crate) type Shared<T> = alloc::sync::Arc<T>;
+#[cfg(not(target_has_atomic = "ptr"))]
+pub(crate) type Shared<T> = alloc::rc::Rc<T>;
+
 /// A copy, for decoders on several threads to share a dictionary parsed once
 impl Clone for Dictionary {
     fn clone(&self) -> Self {

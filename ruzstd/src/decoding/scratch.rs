@@ -2,7 +2,7 @@
 
 use super::decode_buffer::DecodeBuffer;
 use super::sequence_section_decoder::{SeqEntry, SeqTable, SEQ_TABLE_SIZE};
-use crate::decoding::dictionary::Dictionary;
+use crate::decoding::dictionary::{Dictionary, Shared};
 use crate::fse::FSETable;
 use crate::huff0::HuffmanTable;
 use alloc::boxed::Box;
@@ -59,14 +59,13 @@ impl DecoderScratch {
         self.huf.table.reset();
     }
 
-    pub fn init_from_dict(&mut self, dict: &Dictionary) {
+    /// Starts the frame with the dictionary's tables and repeat offsets. Its content is shared,
+    /// not copied.
+    pub fn init_from_dict(&mut self, dict: &Shared<Dictionary>) {
         self.fse.reinit_from(&dict.fse);
         self.huf.table.reinit_from(&dict.huf.table);
         self.offset_hist = dict.offset_hist;
-        self.buffer.dict_content.clear();
-        self.buffer
-            .dict_content
-            .extend_from_slice(&dict.dict_content);
+        self.buffer.dict = Some(Shared::clone(dict));
     }
 }
 
